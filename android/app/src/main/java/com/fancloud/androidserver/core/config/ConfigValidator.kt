@@ -84,6 +84,10 @@ object ConfigValidator {
             }
         }
 
+        if (config.autoWriteMaxKb !in ServerConfig.MIN_AUTO_WRITE_KB..ServerConfig.MAX_AUTO_WRITE_KB) {
+            errors += "自动写入体积上限必须在 ${ServerConfig.MIN_AUTO_WRITE_KB} 到 ${ServerConfig.MAX_AUTO_WRITE_KB} KB 之间"
+        }
+
         return ConfigValidationResult(errors)
     }
 
@@ -117,6 +121,9 @@ object ConfigValidator {
             if (topic != clipTopic || clipTopic !in alertTopics) {
                 errors += "插件主题冲突：「$topic」被多个插件订阅（${names.joinToString("、")}）"
             }
+        }
+        if (config.autoWriteMaxKb !in ServerConfig.MIN_AUTO_WRITE_KB..ServerConfig.MAX_AUTO_WRITE_KB) {
+            errors += "自动写入体积上限必须在 ${ServerConfig.MIN_AUTO_WRITE_KB} 到 ${ServerConfig.MAX_AUTO_WRITE_KB} KB 之间"
         }
         return ConfigValidationResult(errors)
     }

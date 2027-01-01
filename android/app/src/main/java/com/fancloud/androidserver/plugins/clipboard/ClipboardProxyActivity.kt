@@ -1,7 +1,6 @@
 package com.fancloud.androidserver.plugins.clipboard
 
 import android.app.Activity
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
@@ -39,13 +38,18 @@ class ClipboardProxyActivity : Activity() {
         if (!hasFocus || handled) return
         handled = true
 
+        val app = application as AndroidServerApp
+        val cfg = app.configStore.current
         val cm = getSystemService(ClipboardManager::class.java)
         when (intent?.action) {
             ACTION_WRITE_LOCAL -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 if (text.isNotEmpty()) {
-                    cm.setPrimaryClip(ClipData.newPlainText("AndroidServer", text))
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    val ok = applicationContext.writeSystemClipboardSilently(
+                        text = text,
+                        maskPreview = cfg.maskClipboardPreview,
+                    )
+                    if (ok && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                         Toast.makeText(applicationContext, "已写入剪贴板", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -53,14 +57,17 @@ class ClipboardProxyActivity : Activity() {
             }
 
             ACTION_PULL_AND_COPY -> {
-                val app = application as AndroidServerApp
                 val appCtx = applicationContext
                 AppRuntime.appScope.launch {
-                    val res = SyncClipboardClient.fetchLatest(app.configStore.current)
+                    val res = SyncClipboardClient.fetchLatest(cfg)
                     withContext(Dispatchers.Main) {
                         res.onSuccess { p ->
                             if (p.type == "Text" && p.clipboard.isNotEmpty()) {
-                                appCtx.copyRemoteText(p.clipboard, "已拉取并复制远端最新文本")
+                                appCtx.copyRemoteText(
+                                    text = p.clipboard,
+                                    success = "已拉取并复制远端最新文本",
+                                    maskPreview = cfg.maskClipboardPreview,
+                                )
                             } else {
                                 Toast.makeText(appCtx, "远端为 [${p.type}] ${p.file}", Toast.LENGTH_SHORT).show()
                             }

@@ -213,7 +213,11 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                         iconBg = AppColors.PrimaryTint,
                         title = "剪贴板同步 (SyncClipboard)",
                         subtitle = if (saved.isSyncClipboardConfigured()) {
-                            "协议 3.3.6 · Topic: ${saved.clipTopic}"
+                            if (saved.autoWriteClipboard) {
+                                "协议 3.3.6 · 自动写入已开 (≤${saved.autoWriteMaxKb}KB)"
+                            } else {
+                                "协议 3.3.6 · 手动拉取 · Topic: ${saved.clipTopic}"
+                            }
                         } else {
                             "未配置 · 点击填入地址与账号密码"
                         },
@@ -299,7 +303,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     Text("• 凭据存储：ntfy 密码、Token 与 SyncClipboard 密码均通过 Android Keystore AES-256-GCM 加密落盘。", style = MaterialTheme.typography.bodySmall)
                     Text("• 备份隔离：已禁用系统云备份与设备迁移（allowBackup=false）。", style = MaterialTheme.typography.bodySmall)
                     Text("• 组件隔离：内部剪贴板代理 Activity 严格私有（exported=false），系统分享入口独立隔离且不读取剪贴板。", style = MaterialTheme.typography.bodySmall)
-                    Text("• 隐私信号：剪贴板明文默认不经过 ntfy 缓存，也不在锁屏通知栏展示，拉取时校验 SHA-256 防误复制。", style = MaterialTheme.typography.bodySmall)
+                    Text("• 隐私信号与打码：剪贴板明文默认不经过 ntfy 缓存，不在锁屏通知栏展示，拉取时校验 SHA-256 并支持 Android 13+ 敏感预览打码。", style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
@@ -672,16 +676,22 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
     var scUser by remember(saved) { mutableStateOf(saved.syncClipboardUser) }
     var scPass by remember(saved) { mutableStateOf(saved.syncClipboardPass) }
     var clipTopic by remember(saved) { mutableStateOf(saved.clipTopic) }
+    var autoWrite by remember(saved) { mutableStateOf(saved.autoWriteClipboard) }
+    var maxKbText by remember(saved) { mutableStateOf(saved.autoWriteMaxKb.toString()) }
+    var maskPreview by remember(saved) { mutableStateOf(saved.maskClipboardPreview) }
     var showPass by remember { mutableStateOf(false) }
     var errors by remember { mutableStateOf<List<String>>(emptyList()) }
 
+    val kbPresets = listOf(64, 128, 256, 512)
+
     SettingsSubPageContainer(
         title = "剪贴板同步配置",
-        subtitle = "SyncClipboard 3.3.6 直连与隐私信号 Topic",
+        subtitle = "SyncClipboard 3.3.6 直连、自动写入与隐私控制",
         onBack = navigator::navigateBack,
     ) {
         ValidationErrorsBanner(errors)
 
+        SectionHeaderRow(title = "服务器与 Topic")
         HairlineCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -742,12 +752,135 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
             }
         }
 
+        SectionHeaderRow(title = "自动写入与隐私保护")
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "自动写入本机剪贴板",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AppColors.InkPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "收到远端文本信号后自动直连拉取、校验并静默写入手机剪贴板",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.InkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = autoWrite,
+                        onCheckedChange = { autoWrite = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AppColors.Primary,
+                        ),
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "自动写入体积上限（防止超大文本耗流或 Binder 溢出）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppColors.InkSecondary,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(kbPresets) { kb ->
+                            val active = maxKbText == kb.toString()
+                            Surface(
+                                shape = CircleShape,
+                                color = if (active) AppColors.Primary else AppColors.SurfaceLow,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { maxKbText = kb.toString() },
+                            ) {
+                                Text(
+                                    text = if (kb == ServerConfig.DEFAULT_AUTO_WRITE_MAX_KB) "${kb} KB (推荐)" else "${kb} KB",
+                                    style = AppMonoText.Caption,
+                                    color = if (active) Color.White else AppColors.InkPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = maxKbText,
+                        onValueChange = { maxKbText = it.filter(Char::isDigit) },
+                        label = { Text("自定义体积上限（1 ~ 512 KB）") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = cleanInputColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "敏感内容打码预览 (Android 13+)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AppColors.InkPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "写入时附加 EXTRA_IS_SENSITIVE 标记，系统剪贴板浮窗隐藏明文",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.InkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = maskPreview,
+                        onCheckedChange = { maskPreview = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AppColors.Primary,
+                        ),
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AppColors.SurfaceLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "提示：澎湃 OS / ColorOS / OriginOS 等国产系统若拦截后台写入，请在「应用详情 → 权限管理 → 读写剪贴板」设为始终允许。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppColors.InkMuted,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+        }
+
         PrimarySaveButton(label = "保存剪贴板配置") {
+            val parsedMaxKb = maxKbText.toIntOrNull() ?: -1
             val candidate = saved.copy(
                 syncClipboardUrl = scUrl,
                 syncClipboardUser = scUser,
                 syncClipboardPass = scPass,
                 clipTopic = clipTopic,
+                autoWriteClipboard = autoWrite,
+                autoWriteMaxKb = parsedMaxKb,
+                maskClipboardPreview = maskPreview,
             )
             val result = ConfigValidator.validateSyncClipboardSection(
                 candidate,
@@ -930,7 +1063,7 @@ private fun KeepAliveGuideScreen() {
                 HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
                 GuideStepRow("3", "下拉控制中心添加「传剪贴板」磁贴", "任意界面一键上传本机剪贴板到 SyncClipboard。")
                 HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
-                GuideStepRow("4", "代理软件为自建 ntfy 域名配置规则", "若走直连加 DIRECT；若走代理务必使用固定节点组而非 url-test。")
+                GuideStepRow("4", "开启自动写入时放行「读写剪贴板」", "国产 ROM 请在应用权限中设为始终允许，确保后台静默写入生效。")
             }
         }
 

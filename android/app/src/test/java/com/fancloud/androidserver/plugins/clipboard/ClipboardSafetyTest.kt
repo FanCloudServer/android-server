@@ -1,5 +1,7 @@
 package com.fancloud.androidserver.plugins.clipboard
 
+import com.fancloud.androidserver.core.config.ConfigValidator
+import com.fancloud.androidserver.core.config.ServerConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -19,13 +21,14 @@ class ClipboardSafetyTest {
             textBytes = secretText.length,
             fileName = "",
             tsSec = 1_700_000_000L,
+            autoWritten = true,
         )
 
         val summary = formatSafeClipboardStatusSummary(entry)
         assertNotNull(summary)
         assertFalse(summary!!.contains("sk-live"))
         assertFalse(summary.contains("SECRET"))
-        assertTrue(summary.contains("剪贴板"))
+        assertTrue(summary.contains("已自动写入"))
     }
 
     @Test
@@ -53,5 +56,63 @@ class ClipboardSafetyTest {
             profile = RemoteClipboardProfile(type = "Text", clipboard = oldText, file = ""),
         )
         assertEquals(HistoryFetchOutcome.Matched(oldText), matchedOutcome)
+    }
+
+    @Test
+    fun evaluateAutoWriteRespectsToggleTypeSizeAndConfig() {
+        val configured = ServerConfig(
+            syncClipboardUrl = "https://clip.example.com",
+            syncClipboardUser = "alice",
+            syncClipboardPass = "secret",
+            autoWriteClipboard = true,
+            autoWriteMaxKb = 2, // 2048 bytes
+        )
+
+        val signalEntry = ClipboardEntry(
+            sha256 = "h1",
+            type = "Text",
+            resolvedText = null,
+            truncated = true,
+            textBytes = 1024,
+            fileName = "",
+            tsSec = 1L,
+        )
+        assertEquals(AutoWriteDecision.Disabled, evaluateAutoWriteDecision(signalEntry, configured.copy(autoWriteClipboard = false)))
+        assertEquals(AutoWriteDecision.FetchAndWrite, evaluateAutoWriteDecision(signalEntry, configured))
+        assertEquals(
+            AutoWriteDecision.SyncClipboardNotConfigured,
+            evaluateAutoWriteDecision(signalEntry, configured.copy(syncClipboardUrl = "")),
+        )
+
+        val oversizedSignal = signalEntry.copy(textBytes = 3000)
+        assertEquals(
+            AutoWriteDecision.ExceedsLimit(3000, 2048),
+            evaluateAutoWriteDecision(oversizedSignal, configured),
+        )
+
+        val imageEntry = signalEntry.copy(type = "Image", fileName = "a.png")
+        assertEquals(AutoWriteDecision.NonText, evaluateAutoWriteDecision(imageEntry, configured))
+
+        val inlineSmall = signalEntry.copy(resolvedText = "hello", truncated = false, textBytes = 5)
+        assertEquals(AutoWriteDecision.WriteInline("hello"), evaluateAutoWriteDecision(inlineSmall, configured))
+
+        // Multi-byte UTF-8 check: 1000 CJK chars = 3000 bytes > 2 KB
+        val cjkText = "中".repeat(1000)
+        assertTrue(exceedsAutoWriteLimit(cjkText, 2))
+        assertFalse(exceedsAutoWriteLimit("中".repeat(500), 2))
+    }
+
+    @Test
+    fun validatorRejectsOutOfRangeAutoWriteMaxKb() {
+        val base = ServerConfig(
+            ntfyUrl = "https://ntfy.example.com",
+            alertTopicsCsv = "alerts",
+            clipTopic = "sys-clip",
+            syncClipboardUrl = "https://clip.example.com",
+            syncClipboardUser = "alice",
+        )
+        assertFalse(ConfigValidator.validate(base.copy(autoWriteMaxKb = 0)).isValid)
+        assertFalse(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteMaxKb = 1024)).isValid)
+        assertTrue(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteMaxKb = 256)).isValid)
     }
 }

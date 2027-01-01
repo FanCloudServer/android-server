@@ -24,6 +24,9 @@ data class ServerConfig(
     val syncClipboardUser: String = "",
     val syncClipboardPass: String = "",
     val autoStartOnBoot: Boolean = true,
+    val autoWriteClipboard: Boolean = false,
+    val autoWriteMaxKb: Int = DEFAULT_AUTO_WRITE_MAX_KB,
+    val maskClipboardPreview: Boolean = true,
 ) {
     fun parsedAlertTopics(): Set<String> =
         alertTopicsCsv.split(",")
@@ -34,6 +37,8 @@ data class ServerConfig(
     fun normalizedNtfyUrl(): String = ntfyUrl.trim().trimEnd('/')
 
     fun normalizedSyncClipboardUrl(): String = syncClipboardUrl.trim().trimEnd('/')
+
+    fun autoWriteLimitBytes(): Int = autoWriteMaxKb.coerceIn(MIN_AUTO_WRITE_KB, MAX_AUTO_WRITE_KB) * 1024
 
     /**
      * Automatically converts https:// -> wss:// and http:// -> ws:// so users can
@@ -85,6 +90,10 @@ data class ServerConfig(
         sha256("${ntfyAccountFingerprint()}|${topics.sorted().joinToString(",")}")
 
     companion object {
+        const val MIN_AUTO_WRITE_KB = 1
+        const val DEFAULT_AUTO_WRITE_MAX_KB = 256
+        const val MAX_AUTO_WRITE_KB = 512
+
         private fun sha256(input: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(input.toByteArray(Charsets.UTF_8))
@@ -125,6 +134,12 @@ class ServerConfigStore(
             syncClipboardUser = prefs.getString("sc_user", "") ?: "",
             syncClipboardPass = decScPass.value,
             autoStartOnBoot = prefs.getBoolean("auto_start_boot", true),
+            autoWriteClipboard = prefs.getBoolean("clip_auto_write", false),
+            autoWriteMaxKb = prefs.getInt(
+                "clip_auto_write_max_kb",
+                ServerConfig.DEFAULT_AUTO_WRITE_MAX_KB,
+            ).coerceIn(ServerConfig.MIN_AUTO_WRITE_KB, ServerConfig.MAX_AUTO_WRITE_KB),
+            maskClipboardPreview = prefs.getBoolean("clip_mask_preview", true),
         )
 
         // Immediately migrate any legacy plaintext credentials to Keystore-encrypted storage
@@ -153,6 +168,10 @@ class ServerConfigStore(
             keepaliveSec = newConfig.keepaliveSec.coerceIn(30L, 180L),
             syncClipboardUrl = newConfig.syncClipboardUrl.trim().trimEnd('/'),
             syncClipboardUser = newConfig.syncClipboardUser.trim(),
+            autoWriteMaxKb = newConfig.autoWriteMaxKb.coerceIn(
+                ServerConfig.MIN_AUTO_WRITE_KB,
+                ServerConfig.MAX_AUTO_WRITE_KB,
+            ),
         )
         prefs.edit()
             .putString("ntfy_url", cleaned.ntfyUrl)
@@ -167,6 +186,9 @@ class ServerConfigStore(
             .putString("sc_user", cleaned.syncClipboardUser)
             .putString("sc_pass", secretCipher.encrypt(cleaned.syncClipboardPass))
             .putBoolean("auto_start_boot", cleaned.autoStartOnBoot)
+            .putBoolean("clip_auto_write", cleaned.autoWriteClipboard)
+            .putInt("clip_auto_write_max_kb", cleaned.autoWriteMaxKb)
+            .putBoolean("clip_mask_preview", cleaned.maskClipboardPreview)
             .apply()
         _config.value = cleaned
 
