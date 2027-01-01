@@ -948,6 +948,7 @@ class ClipboardPlugin(
         val config by configStore.config.collectAsState()
         val history by records.collectAsState()
         val status by syncStatus.collectAsState()
+        val loadedRemotePage by _loadedRemotePage.collectAsState()
         val canLoadMore by hasMoreRemote.collectAsState()
         val connStatus by UnifiedPushService.status.collectAsState()
 
@@ -1389,14 +1390,14 @@ class ClipboardPlugin(
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, AppColors.Hairline),
                                 onClick = {
-                                    val nextPage = _loadedRemotePage.value + 1
+                                    val nextPage = loadedRemotePage + 1
                                     AppRuntime.appScope.launch {
                                         syncCloudHistory(page = nextPage, checkCapabilities = false)
                                     }
                                 },
                             ) {
                                 Text(
-                                    text = "加载更多云端历史（第 ${_loadedRemotePage.value + 1} 页）",
+                                    text = "加载更多云端历史（第 ${loadedRemotePage + 1} 页）",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = AppColors.Primary,
                                 )
