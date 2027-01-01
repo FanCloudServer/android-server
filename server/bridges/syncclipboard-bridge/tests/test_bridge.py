@@ -82,6 +82,7 @@ class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decoded["mode"], "signal")
         self.assertEqual(decoded["text"], "")
         self.assertTrue(decoded["truncated"])
+        self.assertFalse(decoded["has_data"])
         self.assertNotIn("SUPER_SECRET_PASSWORD_123!", raw.decode("utf-8"))
 
     async def test_p1_failed_push_does_not_poison_dedup_hash(self):
@@ -198,6 +199,208 @@ class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
         auth, mode = bridge.build_ntfy_auth(cfg.ntfy_token, cfg.ntfy_user, cfg.ntfy_pass)
         self.assertEqual(mode, "basic")
         self.assertTrue(auth.startswith("Basic "))
+
+    async def test_v3_image_snapshot_with_numeric_enum_and_data_name(self):
+        cfg = self.make_config()
+        b = bridge.SyncClipboardBridge(cfg)
+        image_hash = "ab" * 32
+
+        client = AsyncMock()
+        client.get.return_value = FakeResponse(
+            200,
+            {
+                "type": 2,
+                "text": "shot_2027.png",
+                "dataName": "shot_2027.png",
+                "hasData": True,
+                "hash": image_hash,
+                "size": 184320,
+            },
+        )
+        client.post.return_value = FakeResponse(200)
+
+        forwarded = await b.fetch_and_forward(client)
+        self.assertTrue(forwarded)
+
+        posted_bytes = client.post.call_args.kwargs["content"]
+        payload = json.loads(posted_bytes.decode("utf-8"))
+        self.assertEqual(payload["type"], "Image")
+        self.assertEqual(payload["file"], "shot_2027.png")
+        self.assertEqual(payload["text"], "")
+        self.assertFalse(payload["truncated"])
+        self.assertEqual(payload["text_bytes"], 0)
+        self.assertEqual(payload["size"], 184320)
+        self.assertTrue(payload["has_data"])
+        self.assertEqual(payload["content_hash"], image_hash.upper())
+        self.assertEqual(
+            payload["sha256"],
+            bridge.compute_clip_hash("Image", "shot_2027.png", "shot_2027.png"),
+        )
+
+    async def test_v3_file_and_group_snapshots_omit_plaintext_and_preserve_metadata(self):
+        cfg = self.make_config(inline_text=True)
+        b = bridge.SyncClipboardBridge(cfg)
+
+        client = AsyncMock()
+        client.get.side_effect = [
+            FakeResponse(
+                200,
+                {
+                    "type": 1,
+                    "text": "report.pdf",
+                    "dataName": "report.pdf",
+                    "hasData": True,
+                    "hash": "12" * 32,
+                    "size": 4096,
+                },
+            ),
+            FakeResponse(
+                200,
+                {
+                    "type": 3,
+                    "text": "secret_doc.pdf\nphoto.png",
+                    "dataName": "Group_20270101.zip",
+                    "hasData": True,
+                    "hash": "34" * 32,
+                    "size": 99999,
+                },
+            ),
+        ]
+        client.post.return_value = FakeResponse(200)
+
+        self.assertTrue(await b.fetch_and_forward(client))
+        file_payload = json.loads(client.post.call_args_list[0].kwargs["content"].decode("utf-8"))
+        self.assertEqual(file_payload["type"], "File")
+        self.assertEqual(file_payload["file"], "report.pdf")
+        self.assertEqual(file_payload["text"], "")
+        self.assertEqual(file_payload["size"], 4096)
+        self.assertTrue(file_payload["has_data"])
+
+        self.assertTrue(await b.fetch_and_forward(client))
+        group_raw = client.post.call_args_list[1].kwargs["content"].decode("utf-8")
+        group_payload = json.loads(group_raw)
+        self.assertEqual(group_payload["type"], "Group")
+        self.assertEqual(group_payload["file"], "Group_20270101.zip")
+        self.assertEqual(group_payload["text"], "")
+        self.assertEqual(group_payload["size"], 99999)
+        self.assertTrue(group_payload["has_data"])
+        self.assertNotIn("secret_doc.pdf", group_raw)
+        self.assertEqual(
+            group_payload["sha256"],
+            bridge.compute_clip_hash("Group", "secret_doc.pdf\nphoto.png", "Group_20270101.zip"),
+        )
+
+    async def test_v3_external_long_text_is_never_inlined_and_empty_text_does_not_fallback(self):
+        cfg = self.make_config(inline_text=True)
+        b = bridge.SyncClipboardBridge(cfg)
+
+        client = AsyncMock()
+        client.get.return_value = FakeResponse(
+            200,
+            {
+                "type": 0,
+                "text": "he",
+                "dataName": "Text_1.txt",
+                "hasData": True,
+                "hash": "56" * 32,
+                "size": 50000,
+            },
+        )
+        client.post.return_value = FakeResponse(200)
+
+        self.assertTrue(await b.fetch_and_forward(client))
+        payload = json.loads(client.post.call_args.kwargs["content"].decode("utf-8"))
+        self.assertEqual(payload["type"], "Text")
+        self.assertEqual(payload["text"], "")
+        self.assertTrue(payload["truncated"])
+        self.assertTrue(payload["has_data"])
+        self.assertEqual(payload["file"], "Text_1.txt")
+        self.assertEqual(payload["size"], 50000)
+        self.assertEqual(payload["text_bytes"], 50000)
+        self.assertEqual(
+            payload["sha256"],
+            bridge.compute_clip_hash("Text", "he", "Text_1.txt"),
+        )
+
+        # Empty modern "text" field must not fall through to a stale legacy "Clipboard" field
+        snap = bridge.parse_profile_snapshot({"type": 0, "text": "", "Clipboard": "stale"})
+        self.assertEqual(snap.clip_type, "Text")
+        self.assertEqual(snap.clipboard, "")
+
+    async def test_same_filename_with_different_content_hash_is_not_deduplicated(self):
+        cfg = self.make_config()
+        b = bridge.SyncClipboardBridge(cfg)
+
+        client = AsyncMock()
+        client.get.side_effect = [
+            FakeResponse(
+                200,
+                {
+                    "type": "File",
+                    "text": "report.pdf",
+                    "dataName": "report.pdf",
+                    "hasData": True,
+                    "hash": "aa" * 32,
+                    "size": 1000,
+                },
+            ),
+            FakeResponse(
+                200,
+                {
+                    "type": "File",
+                    "text": "report.pdf",
+                    "dataName": "report.pdf",
+                    "hasData": True,
+                    "hash": "bb" * 32,
+                    "size": 2000,
+                },
+            ),
+            FakeResponse(
+                200,
+                {
+                    "type": "File",
+                    "text": "report.pdf",
+                    "dataName": "report.pdf",
+                    "hasData": True,
+                    "hash": "bb" * 32,
+                    "size": 2000,
+                },
+            ),
+        ]
+        client.post.return_value = FakeResponse(200)
+
+        self.assertTrue(await b.fetch_and_forward(client))
+        self.assertTrue(await b.fetch_and_forward(client))
+        self.assertFalse(await b.fetch_and_forward(client))
+        self.assertEqual(client.post.await_count, 2)
+
+    def test_legacy_image_snapshot_and_oversized_data_name_budget(self):
+        legacy = bridge.parse_profile_snapshot(
+            {"Type": "Image", "Clipboard": "", "File": "legacy.png"}
+        )
+        self.assertEqual(legacy.clip_type, "Image")
+        self.assertEqual(legacy.file_name, "legacy.png")
+        self.assertTrue(legacy.has_data)
+        self.assertEqual(legacy.content_hash, "")
+        self.assertIsNone(legacy.size)
+
+        long_name = ("图" * 2000) + ".png"
+        sig_hash = bridge.compute_clip_hash("Image", long_name, long_name)
+        raw = bridge.build_ntfy_payload(
+            clip_type="Image",
+            clipboard=long_name,
+            file_name=long_name,
+            clip_hash=sig_hash,
+            max_payload_bytes=512,
+            content_hash="ef" * 32,
+            has_data=True,
+            size=65536,
+        )
+        self.assertLessEqual(len(raw), 512)
+        parsed = json.loads(raw.decode("utf-8"))
+        self.assertEqual(parsed["sha256"], sig_hash)
+        self.assertEqual(parsed["content_hash"], "EF" * 32)
+        self.assertTrue(len(parsed["file"]) < len(long_name))
 
 
 if __name__ == "__main__":

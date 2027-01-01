@@ -19,6 +19,22 @@ log = logging.getLogger("syncclipboard-bridge")
 
 SIGNALR_RS = "\x1e"  # SignalR JSON protocol record separator
 HARD_NTFY_LIMIT_BYTES = 4000  # Keep safely under ntfy's default 4096-byte message cap
+MAX_CONTENT_HASH_LEN = 128
+
+PROFILE_TYPE_MAP: dict[int | str, str] = {
+    0: "Text",
+    1: "File",
+    2: "Image",
+    3: "Group",
+    "0": "Text",
+    "1": "File",
+    "2": "Image",
+    "3": "Group",
+    "text": "Text",
+    "file": "File",
+    "image": "Image",
+    "group": "Group",
+}
 
 
 def parse_bool_env(value: str | None, default: bool = False) -> bool:
@@ -28,11 +44,10 @@ def parse_bool_env(value: str | None, default: bool = False) -> bool:
 
 
 def http_to_ws_url(url: str) -> str:
-    lower = url.lower()
-    if lower.startswith("https://"):
-        return "wss://" + url[8:]
-    if lower.startswith("http://"):
-        return "ws://" + url[7:]
+    if url.startswith("https://"):
+        return "wss://" + url[len("https://") :]
+    if url.startswith("http://"):
+        return "ws://" + url[len("http://") :]
     return url
 
 
@@ -54,6 +69,101 @@ def compute_clip_hash(clip_type: str, clipboard: str, file_name: str) -> str:
     """Matches ClipboardLoopGuard.computeHash() on Android."""
     raw = f"{clip_type}|{clipboard}|{file_name}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def normalize_profile_type(raw: Any) -> str:
+    if isinstance(raw, bool) or raw is None:
+        return "Text"
+    if isinstance(raw, int):
+        return PROFILE_TYPE_MAP.get(raw, "Text")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return "Text"
+        return PROFILE_TYPE_MAP.get(stripped.lower(), stripped)
+    return "Text"
+
+
+def _pick_first_present(data: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return None
+
+
+def _pick_str(data: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        if key in data and isinstance(data[key], str):
+            return data[key]
+    return ""
+
+
+def _pick_bool(data: dict[str, Any], *keys: str) -> bool | None:
+    for key in keys:
+        val = data.get(key)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _pick_non_negative_int(data: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = data.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return None
+
+
+@dataclass(frozen=True)
+class ClipboardSnapshot:
+    clip_type: str
+    clipboard: str
+    file_name: str
+    content_hash: str
+    has_data: bool
+    size: int | None
+    signal_hash: str
+
+    @property
+    def dedup_key(self) -> str:
+        """
+        Include official content_hash when available so overwriting a file/image
+        with the same file_name still triggers a new notification.
+        """
+        if self.content_hash:
+            return f"{self.signal_hash}:{self.content_hash}"
+        return self.signal_hash
+
+
+def parse_profile_snapshot(data: dict[str, Any]) -> ClipboardSnapshot:
+    """
+    Parse both SyncClipboard 3.3.6 ProfileDto (type/text/dataName/hash/hasData/size)
+    and legacy WebDAV/v2 snapshots (Type/Clipboard/File).
+    """
+    clip_type = normalize_profile_type(_pick_first_present(data, "type", "Type"))
+    clipboard = _pick_str(data, "text", "Text", "clipboard", "Clipboard")
+    file_name = _pick_str(data, "dataName", "DataName", "file", "File")
+    content_hash = _pick_str(data, "hash", "Hash").strip().upper()[:MAX_CONTENT_HASH_LEN]
+
+    explicit_has_data = _pick_bool(data, "hasData", "HasData")
+    if explicit_has_data is not None:
+        has_data = explicit_has_data
+    else:
+        # Legacy snapshots omit hasData; treat non-Text items with a file name as external data.
+        has_data = clip_type != "Text" and bool(file_name)
+
+    size = _pick_non_negative_int(data, "size", "Size")
+    signal_hash = compute_clip_hash(clip_type, clipboard, file_name)
+
+    return ClipboardSnapshot(
+        clip_type=clip_type,
+        clipboard=clipboard,
+        file_name=file_name,
+        content_hash=content_hash,
+        has_data=has_data,
+        size=size,
+        signal_hash=signal_hash,
+    )
 
 
 @dataclass(frozen=True)
@@ -149,23 +259,39 @@ def build_ntfy_payload(
     inline_text: bool = False,
     max_payload_bytes: int = 3800,
     now_ts: int | None = None,
+    content_hash: str = "",
+    has_data: bool = False,
+    size: int | None = None,
 ) -> bytes:
     """
     Build a strictly size-bounded UTF-8 JSON payload for ntfy.
     By default (inline_text=False), emits signal-only metadata without clipboard plaintext.
+    External text (has_data=True) is never inlined because snapshot text is only a preview.
     """
     budget = max(256, min(max_payload_bytes, HARD_NTFY_LIMIT_BYTES))
     ts = int(time.time()) if now_ts is None else now_ts
-    text_bytes_len = len(clipboard.encode("utf-8")) if clip_type == "Text" else 0
+    safe_type = normalize_profile_type(clip_type)
+    safe_content_hash = content_hash.strip().upper()[:MAX_CONTENT_HASH_LEN]
+
+    preview_utf8_len = len(clipboard.encode("utf-8")) if safe_type == "Text" else 0
+    resolved_size = size if (size is not None and size >= 0) else preview_utf8_len
+    if safe_type == "Text" and has_data and resolved_size > 0:
+        # Use server-reported length as a lower bound so Android auto-write can skip oversized external text.
+        text_bytes_len = max(preview_utf8_len, resolved_size)
+    else:
+        text_bytes_len = preview_utf8_len
 
     safe_file = file_name
     base_payload: dict[str, Any] = {
         "schema": "clip.v2",
         "mode": "inline" if inline_text else "signal",
-        "type": clip_type,
+        "type": safe_type,
         "text": "",
-        "truncated": clip_type == "Text",
+        "truncated": safe_type == "Text",
         "text_bytes": text_bytes_len,
+        "size": resolved_size,
+        "has_data": bool(has_data),
+        "content_hash": safe_content_hash,
         "file": safe_file,
         "sha256": clip_hash,
         "ts": ts,
@@ -174,8 +300,11 @@ def build_ntfy_payload(
     encoded = _encode_json(base_payload)
     if len(encoded) > budget and safe_file:
         base_payload, encoded = _trim_to_json_budget(base_payload, "file", safe_file, budget)
+    if len(encoded) > budget and safe_content_hash:
+        base_payload = dict(base_payload, content_hash="")
+        encoded = _encode_json(base_payload)
 
-    if not inline_text or clip_type != "Text":
+    if not inline_text or safe_type != "Text" or has_data:
         return encoded
 
     full_payload = dict(base_payload, text=clipboard, truncated=False)
@@ -187,16 +316,17 @@ def build_ntfy_payload(
     return _encode_json(truncated_payload)
 
 
-def parse_signalr_frames(raw_frame: str) -> list[dict[str, Any]]:
+def parse_signalr_frames(raw_frame: str | bytes) -> list[dict[str, Any]]:
+    text = raw_frame.decode("utf-8") if isinstance(raw_frame, bytes) else raw_frame
     frames: list[dict[str, Any]] = []
-    for part in raw_frame.split(SIGNALR_RS):
+    for part in text.split(SIGNALR_RS):
         if not part.strip():
             continue
         frames.append(json.loads(part))
     return frames
 
 
-def parse_signalr_handshake(raw_frame: str) -> list[dict[str, Any]]:
+def parse_signalr_handshake(raw_frame: str | bytes) -> list[dict[str, Any]]:
     """
     Validate the SignalR handshake response and return any piggybacked trailing frames
     that arrived in the same WebSocket packet.
@@ -221,6 +351,7 @@ class SyncClipboardBridge:
             config.ntfy_token, config.ntfy_user, config.ntfy_pass
         )
         self.last_pushed_hash: str | None = None
+        self._forward_lock = asyncio.Lock()
 
     def build_ntfy_headers(self) -> dict[str, str]:
         headers = {
@@ -234,60 +365,62 @@ class SyncClipboardBridge:
         return headers
 
     async def fetch_and_forward(self, client: httpx.AsyncClient) -> bool:
-        resp = await client.get(
-            f"{self.config.sc_http_url}/SyncClipboard.json",
-            headers={"Authorization": self.sc_auth},
-            timeout=5.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        async with self._forward_lock:
+            resp = await client.get(
+                f"{self.config.sc_http_url}/SyncClipboard.json",
+                headers={"Authorization": self.sc_auth},
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
 
-        clip_type = data.get("Type") or data.get("type") or "Text"
-        clipboard = data.get("Clipboard") or data.get("clipboard") or ""
-        file_name = data.get("File") or data.get("file") or ""
+            snapshot = parse_profile_snapshot(data)
+            if snapshot.dedup_key == self.last_pushed_hash:
+                return False
 
-        clip_hash = compute_clip_hash(clip_type, clipboard, file_name)
-        if clip_hash == self.last_pushed_hash:
-            return False
+            payload_bytes = build_ntfy_payload(
+                clip_type=snapshot.clip_type,
+                clipboard=snapshot.clipboard,
+                file_name=snapshot.file_name,
+                clip_hash=snapshot.signal_hash,
+                inline_text=self.config.inline_text,
+                max_payload_bytes=self.config.max_payload_bytes,
+                content_hash=snapshot.content_hash,
+                has_data=snapshot.has_data,
+                size=snapshot.size,
+            )
 
-        payload_bytes = build_ntfy_payload(
-            clip_type=clip_type,
-            clipboard=clipboard,
-            file_name=file_name,
-            clip_hash=clip_hash,
-            inline_text=self.config.inline_text,
-            max_payload_bytes=self.config.max_payload_bytes,
-        )
+            headers = self.build_ntfy_headers()
+            last_exc: Exception | None = None
+            for attempt in range(1, self.config.forward_retries + 1):
+                try:
+                    push_resp = await client.post(
+                        f"{self.config.ntfy_url}/{self.config.ntfy_topic}",
+                        content=payload_bytes,
+                        headers=headers,
+                        timeout=5.0,
+                    )
+                    push_resp.raise_for_status()
+                    # P1 fix: commit dedup key ONLY after ntfy confirms 2xx
+                    self.last_pushed_hash = snapshot.dedup_key
+                    log.info(
+                        "Forwarded %s -> ntfy/%s (mode=%s, has_data=%s, size=%s, bytes=%d, hash=%s...)",
+                        snapshot.clip_type,
+                        self.config.ntfy_topic,
+                        "inline" if self.config.inline_text else "signal",
+                        snapshot.has_data,
+                        snapshot.size,
+                        len(payload_bytes),
+                        snapshot.signal_hash[:8],
+                    )
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < self.config.forward_retries:
+                        await asyncio.sleep(0.5 * attempt)
 
-        headers = self.build_ntfy_headers()
-        last_exc: Exception | None = None
-        for attempt in range(1, self.config.forward_retries + 1):
-            try:
-                push_resp = await client.post(
-                    f"{self.config.ntfy_url}/{self.config.ntfy_topic}",
-                    content=payload_bytes,
-                    headers=headers,
-                    timeout=5.0,
-                )
-                push_resp.raise_for_status()
-                # P1 fix: commit dedup hash ONLY after ntfy confirms 2xx
-                self.last_pushed_hash = clip_hash
-                log.info(
-                    "Forwarded %s -> ntfy/%s (mode=%s, bytes=%d, hash=%s...)",
-                    clip_type,
-                    self.config.ntfy_topic,
-                    "inline" if self.config.inline_text else "signal",
-                    len(payload_bytes),
-                    clip_hash[:8],
-                )
-                return True
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self.config.forward_retries:
-                    await asyncio.sleep(0.5 * attempt)
-
-        assert last_exc is not None
-        raise last_exc
+            assert last_exc is not None
+            raise last_exc
 
     async def handle_signalr_message(
         self,
