@@ -3,6 +3,7 @@ package com.fancloud.androidserver.plugins.clipboard.data
 import com.fancloud.androidserver.plugins.clipboard.ClipboardLoopGuard
 import com.fancloud.androidserver.plugins.clipboard.RemoteHistoryRecord
 import com.fancloud.androidserver.plugins.clipboard.SyncClipboardProfile
+import java.io.File
 
 enum class SyncOpPhase {
     IDLE,
@@ -67,11 +68,53 @@ object ClipboardHistoryMerger {
             hasData = text.length > 10_240,
             fileName = existing?.fileName.orEmpty(),
             size = text.length.toLong(),
+            localFilePath = existing?.localFilePath,
+            transferDataHash = existing?.transferDataHash,
             syncState = state.name,
             lastError = errorMessage,
             starred = existing?.starred ?: false,
             pinned = existing?.pinned ?: false,
             autoWritten = (existing?.autoWritten ?: false) || autoWritten,
+            createdAtMs = existing?.createdAtMs?.takeIf { it > 0L } ?: nowMs,
+            lastModifiedMs = nowMs,
+            lastAccessedMs = nowMs,
+            remoteExpired = false,
+        )
+    }
+
+    fun buildLocalMediaEntity(
+        type: String,
+        fileName: String,
+        profileHash: String,
+        transferDataHash: String,
+        sizeBytes: Long,
+        localFilePath: String,
+        state: ClipboardSyncState,
+        nowMs: Long,
+        existing: ClipboardHistoryEntity? = null,
+        errorMessage: String? = null,
+    ): ClipboardHistoryEntity {
+        val normalizedType = SyncClipboardProfile.normalizeProfileType(type)
+        val profileId = SyncClipboardProfile.profileId(normalizedType, profileHash)
+        val signalHash = ClipboardLoopGuard.computeHash(normalizedType, fileName, fileName)
+        return ClipboardHistoryEntity(
+            profileId = profileId,
+            type = normalizedType,
+            contentHash = profileHash,
+            signalHash = signalHash,
+            title = existing?.title,
+            previewText = fileName,
+            fullText = null,
+            hasData = true,
+            fileName = fileName,
+            size = sizeBytes,
+            localFilePath = localFilePath,
+            transferDataHash = transferDataHash,
+            syncState = state.name,
+            lastError = errorMessage,
+            starred = existing?.starred ?: false,
+            pinned = existing?.pinned ?: false,
+            autoWritten = existing?.autoWritten ?: false,
             createdAtMs = existing?.createdAtMs?.takeIf { it > 0L } ?: nowMs,
             lastModifiedMs = nowMs,
             lastAccessedMs = nowMs,
@@ -98,18 +141,15 @@ object ClipboardHistoryMerger {
                 else -> null
             }
 
-            // Determine synced vs server-only status without overwriting active transfer states
-            val nextState = when {
-                prev?.stateEnum == ClipboardSyncState.UPLOADING ||
-                    prev?.stateEnum == ClipboardSyncState.DOWNLOADING -> prev.stateEnum
-                resolvedFullText != null -> ClipboardSyncState.SYNCED
-                else -> ClipboardSyncState.SERVER_ONLY
+            val existingLocalPath = prev?.localFilePath?.takeIf { path ->
+                path.isNotBlank() && File(path).exists()
             }
+            val existingTransferHash = if (existingLocalPath != null) prev?.transferDataHash else null
 
             val computedSignalHash = if (remote.type == "Text") {
                 ClipboardLoopGuard.computeHash("Text", remote.text, "")
             } else {
-                prev?.signalHash.orEmpty()
+                ClipboardLoopGuard.computeHash(remote.type, remote.text, remote.text)
             }
 
             // Reconcile any temporary ntfy signal placeholder matching this remote record
@@ -124,14 +164,29 @@ object ClipboardHistoryMerger {
                 }
             }
 
-            val finalFullText = resolvedFullText ?: signalPlaceholders
-                .firstOrNull { it.profileId in obsoleteSignals && it.fullText != null }
-                ?.fullText
-
-            val effectiveState = if (finalFullText != null && nextState == ClipboardSyncState.SERVER_ONLY) {
-                ClipboardSyncState.SYNCED
+            val matchedPlaceholder = signalPlaceholders.firstOrNull { it.profileId in obsoleteSignals }
+            val finalFullText = resolvedFullText ?: matchedPlaceholder?.fullText
+            val finalLocalPath = existingLocalPath ?: matchedPlaceholder?.localFilePath?.takeIf {
+                it.isNotBlank() && File(it).exists()
+            }
+            val finalTransferHash = existingTransferHash ?: if (finalLocalPath != null) {
+                matchedPlaceholder?.transferDataHash
             } else {
-                nextState
+                null
+            }
+
+            val isLocallyAvailable = if (remote.type == "Text") {
+                finalFullText != null
+            } else {
+                finalLocalPath != null
+            }
+
+            // Determine synced vs server-only status without overwriting active transfer states
+            val effectiveState = when {
+                prev?.stateEnum == ClipboardSyncState.UPLOADING ||
+                    prev?.stateEnum == ClipboardSyncState.DOWNLOADING -> prev.stateEnum
+                isLocallyAvailable -> ClipboardSyncState.SYNCED
+                else -> ClipboardSyncState.SERVER_ONLY
             }
 
             toUpsert += ClipboardHistoryEntity(
@@ -145,6 +200,8 @@ object ClipboardHistoryMerger {
                 hasData = remote.hasData,
                 fileName = if (remote.type != "Text") remote.text else prev?.fileName.orEmpty(),
                 size = remote.size,
+                localFilePath = finalLocalPath,
+                transferDataHash = finalTransferHash,
                 syncState = effectiveState.name,
                 lastError = if (effectiveState == ClipboardSyncState.SYNC_ERROR) prev?.lastError else null,
                 starred = remote.starred,

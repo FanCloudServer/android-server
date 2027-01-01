@@ -2,7 +2,9 @@ package com.fancloud.androidserver.plugins.clipboard
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyncClipboardProfileTest {
@@ -31,6 +33,44 @@ class SyncClipboardProfileTest {
         assertEquals(text.length, obj.getInt("Size"))
         assertEquals(text, obj.getString("Text"))
         assertEquals(text, obj.getString("Clipboard"))
+    }
+
+    @Test
+    fun encodedMediaMatchesSyncClipboard336AndLegacyFields() {
+        val transferHash = SyncClipboardProfile.computeBytesSha256Upper("png-bytes".toByteArray())
+        val profileHash = SyncClipboardProfile.computeFileProfileHash("shot.png", transferHash)
+        assertEquals(
+            SyncClipboardProfile.computeContentHash("shot.png|$transferHash"),
+            profileHash,
+        )
+
+        val encoded = SyncClipboardProfile.encodeMedia(
+            type = "Image",
+            fileName = "shot.png",
+            profileHash = profileHash,
+            transferDataHash = transferHash,
+            sizeBytes = 9L,
+        )
+        val obj = JSONObject(encoded)
+        assertEquals("Image", obj.getString("Type"))
+        assertEquals(profileHash, obj.getString("Hash"))
+        assertEquals("shot.png", obj.getString("Text"))
+        assertEquals("shot.png", obj.getString("DataName"))
+        assertEquals(true, obj.getBoolean("HasData"))
+        assertEquals(transferHash, obj.getString("TransferDataHash"))
+        assertEquals(9L, obj.getLong("Size"))
+        assertEquals("", obj.getString("Clipboard"))
+        assertEquals("shot.png", obj.getString("File"))
+    }
+
+    @Test
+    fun sanitizeFileNameProducesValidCrossPlatformNames() {
+        val hash = "A".repeat(64)
+        assertEquals("Image_${"A".repeat(32)}.png", SyncClipboardProfile.sanitizeFileName(null, "Image", hash))
+        assertEquals("report_2027.pdf", SyncClipboardProfile.sanitizeFileName("dir/report:2027.pdf", "File", hash))
+        assertTrue(SyncClipboardProfile.isValidTransferFileName("hello world.png"))
+        assertFalse(SyncClipboardProfile.isValidTransferFileName("../escape.png"))
+        assertFalse(SyncClipboardProfile.isValidTransferFileName("trailing."))
     }
 
     @Test
