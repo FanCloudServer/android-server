@@ -11,6 +11,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "sys-custom").strip()
 NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "").strip()
 NTFY_USER = os.environ.get("NTFY_USER", "").strip()
 NTFY_PASS = os.environ.get("NTFY_PASS", "")
+NTFY_CACHE = os.environ.get("NTFY_CACHE", "no").strip().lower() or "no"
 
 
 def build_ntfy_auth() -> str | None:
@@ -23,7 +24,10 @@ def build_ntfy_auth() -> str | None:
 
 
 async def push_signal(client: httpx.AsyncClient, event_name: str, data: dict) -> None:
-    headers = {"X-Priority": "2"}
+    headers = {
+        "X-Priority": "2",
+        "X-Cache": NTFY_CACHE,
+    }
     auth_header = build_ntfy_auth()
     if auth_header:
         headers["Authorization"] = auth_header
@@ -36,7 +40,7 @@ async def push_signal(client: httpx.AsyncClient, event_name: str, data: dict) ->
     }
     resp = await client.post(
         f"{NTFY_URL}/{NTFY_TOPIC}",
-        content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         headers=headers,
         timeout=5.0,
     )
