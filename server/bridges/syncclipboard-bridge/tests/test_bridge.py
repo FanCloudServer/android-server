@@ -1,4 +1,3 @@
-import asyncio
 import json
 import sys
 import unittest
@@ -9,141 +8,196 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge  # noqa: E402
 
 
+class FakeHttpError(RuntimeError):
+    pass
+
+
 class FakeResponse:
-    def __init__(self, status_code: int = 200, json_data=None):
+    def __init__(self, status_code: int = 200, json_data: dict | None = None):
         self.status_code = status_code
         self._json = json_data or {}
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
 
     def json(self):
         return self._json
 
-
-class FakeHttpClient:
-    def __init__(self, profile, post_responses):
-        self.profile = profile
-        self.post_responses = list(post_responses)
-        self.posts = []
-
-    async def get(self, url, headers=None, timeout=None):
-        return FakeResponse(200, self.profile)
-
-    async def post(self, url, content=None, headers=None, timeout=None):
-        self.posts.append((url, content, headers))
-        if self.post_responses:
-            return self.post_responses.pop(0)
-        return FakeResponse(200)
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise FakeHttpError(f"HTTP {self.status_code}")
 
 
-class BridgeTests(unittest.TestCase):
-    def _base_settings(self, **overrides):
-        env = {
-            "SC_URL": "https://clip.example.com",
-            "SC_USER": "alice",
-            "SC_PASS": "secret",
-            "NTFY_URL": "https://ntfy.example.com",
-            "NTFY_TOPIC": "sys-clip",
-            "NTFY_TOKEN": "tk_abc",
-            "PUSH_RETRIES": "1",
-        }
-        env.update(overrides)
-        return bridge.load_settings(env)
+class FakeWebSocket:
+    def __init__(self, handshake_reply: str, frames: list[str] | None = None):
+        self.handshake_reply = handshake_reply
+        self.frames = list(frames or [])
+        self.sent: list[str] = []
 
-    def test_default_metadata_only_and_no_cache(self):
-        settings = self._base_settings()
-        self.assertFalse(settings["inline_clipboard_text"])
-        self.assertEqual(settings["ntfy_cache"], "no")
+    async def send(self, data: str):
+        self.sent.append(data)
 
-        b = bridge.SyncClipboardBridge(settings)
-        client = FakeHttpClient(
-            {"Type": "Text", "Clipboard": "my-super-secret-password", "File": ""},
-            [FakeResponse(200)],
+    async def recv(self) -> str:
+        return self.handshake_reply
+
+    def __aiter__(self):
+        self._iter = iter(self.frames)
+        return self
+
+    async def __anext__(self) -> str:
+        try:
+            return next(self._iter)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
+    def make_config(self, **overrides) -> bridge.BridgeConfig:
+        base = dict(
+            sc_http_url="http://sc:5033",
+            sc_ws_url="ws://sc:5033/SyncClipboardHub",
+            sc_user="alice",
+            sc_pass="secret",
+            ntfy_url="http://ntfy",
+            ntfy_topic="sys-clip",
+            ntfy_token="tk_123",
+            forward_retries=1,
         )
-        pushed = asyncio.run(b.fetch_and_forward(client))
-        self.assertTrue(pushed)
-        self.assertEqual(len(client.posts), 1)
-        _, content, headers = client.posts[0]
+        base.update(overrides)
+        return bridge.BridgeConfig(**base)
+
+    def test_p0_default_signal_only_omits_plaintext_and_sets_no_cache(self):
+        cfg = self.make_config()
+        b = bridge.SyncClipboardBridge(cfg)
+        headers = b.build_ntfy_headers()
         self.assertEqual(headers["X-Cache"], "no")
-        body = json.loads(content.decode("utf-8"))
-        self.assertEqual(body["text"], "")
-        self.assertFalse(body["hasInlineText"])
-        self.assertNotIn("my-super-secret-password", content.decode("utf-8"))
+        self.assertEqual(headers["Authorization"], "Bearer tk_123")
 
-    def test_failed_push_does_not_dedup_next_attempt(self):
-        settings = self._base_settings(PUSH_RETRIES="1")
-        b = bridge.SyncClipboardBridge(settings)
-        client = FakeHttpClient(
-            {"Type": "Text", "Clipboard": "hello", "File": ""},
-            [FakeResponse(503), FakeResponse(200)],
+        raw = bridge.build_ntfy_payload(
+            clip_type="Text",
+            clipboard="SUPER_SECRET_PASSWORD_123!",
+            file_name="",
+            clip_hash="a" * 64,
+            inline_text=cfg.inline_text,
         )
-        with self.assertRaises(RuntimeError):
-            asyncio.run(b.fetch_and_forward(client))
+        decoded = json.loads(raw.decode("utf-8"))
+        self.assertEqual(decoded["schema"], "clip.v2")
+        self.assertEqual(decoded["mode"], "signal")
+        self.assertEqual(decoded["text"], "")
+        self.assertTrue(decoded["truncated"])
+        self.assertNotIn("SUPER_SECRET_PASSWORD_123!", raw.decode("utf-8"))
+
+    async def test_p1_failed_push_does_not_poison_dedup_hash(self):
+        cfg = self.make_config(forward_retries=1)
+        b = bridge.SyncClipboardBridge(cfg)
+
+        client = AsyncMock()
+        client.get.return_value = FakeResponse(
+            200, {"Type": "Text", "Clipboard": "important-data", "File": ""}
+        )
+        client.post.side_effect = [FakeResponse(503), FakeResponse(200)]
+
+        with self.assertRaises(FakeHttpError):
+            await b.fetch_and_forward(client)
         self.assertIsNone(b.last_pushed_hash)
 
-        # Retry for the SAME content must NOT be skipped
-        pushed = asyncio.run(b.fetch_and_forward(client))
-        self.assertTrue(pushed)
+        forwarded = await b.fetch_and_forward(client)
+        self.assertTrue(forwarded)
         self.assertIsNotNone(b.last_pushed_hash)
 
-        # Subsequent call for same content IS deduplicated
-        pushed_again = asyncio.run(b.fetch_and_forward(client))
-        self.assertFalse(pushed_again)
+        forwarded_again = await b.fetch_and_forward(client)
+        self.assertFalse(forwarded_again)
 
-    def test_json_payload_never_exceeds_ntfy_limit_with_escaping(self):
-        tricky_text = ('"\\\n' * 1200)
-        clip_hash = bridge.compute_clip_hash("Text", tricky_text, "a" * 500)
+    def test_p1_json_payload_strictly_respects_serialized_byte_budget(self):
+        tricky_text = ('"\n😀中' * 600)
         raw = bridge.build_ntfy_payload(
-            "Text",
-            tricky_text,
-            "a" * 500,
-            clip_hash,
-            inline_clipboard_text=True,
-            inline_text_limit=3500,
+            clip_type="Text",
+            clipboard=tricky_text,
+            file_name="x" * 5000,
+            clip_hash="b" * 64,
+            inline_text=True,
+            max_payload_bytes=3800,
         )
-        self.assertLessEqual(len(raw), bridge.MAX_NTFY_BYTES)
+        self.assertLessEqual(len(raw), 3800)
         parsed = json.loads(raw.decode("utf-8"))
         self.assertTrue(parsed["truncated"])
-        self.assertFalse(parsed["hasInlineText"])
+        self.assertEqual(parsed["text"], "")
 
-        short_hash = bridge.compute_clip_hash("Text", "hello world", "")
-        short_raw = bridge.build_ntfy_payload(
-            "Text",
-            "hello world",
-            "",
-            short_hash,
-            inline_clipboard_text=True,
+        small_raw = bridge.build_ntfy_payload(
+            clip_type="Text",
+            clipboard="hello 世界",
+            file_name="",
+            clip_hash="c" * 64,
+            inline_text=True,
+            max_payload_bytes=3800,
         )
-        parsed_short = json.loads(short_raw.decode("utf-8"))
-        self.assertTrue(parsed_short["hasInlineText"])
-        self.assertFalse(parsed_short["truncated"])
-        self.assertEqual(parsed_short["text"], "hello world")
+        self.assertLessEqual(len(small_raw), 3800)
+        parsed_small = json.loads(small_raw.decode("utf-8"))
+        self.assertFalse(parsed_small["truncated"])
+        self.assertEqual(parsed_small["text"], "hello 世界")
 
-    def test_signalr_handshake_error_and_coalesced_frames(self):
+    def test_p1_signalr_handshake_validation_and_trailing_frames(self):
         with self.assertRaises(RuntimeError):
-            bridge.parse_signalr_handshake('{"error":"Unauthorized"}\x1e')
+            bridge.parse_signalr_handshake('{"error":"auth failed"}\x1e')
 
         trailing = bridge.parse_signalr_handshake(
-            '{}\x1e{"type":1,"target":"RemoteProfileChanged"}\x1e'
+            '{}\x1e{"type":6}\x1e{"type":1,"target":"RemoteProfileChanged"}\x1e'
         )
-        self.assertEqual(len(trailing), 1)
-        self.assertEqual(trailing[0]["target"], "RemoteProfileChanged")
+        self.assertEqual(len(trailing), 2)
+        self.assertEqual(trailing[0]["type"], 6)
+        self.assertEqual(trailing[1]["target"], "RemoteProfileChanged")
 
-    def test_signalr_ping_and_close_frames(self):
-        b = bridge.SyncClipboardBridge(self._base_settings())
+    async def test_p1_signalr_close_frame_stops_loop_and_ping_replies(self):
+        cfg = self.make_config()
+        b = bridge.SyncClipboardBridge(cfg)
         ws = AsyncMock()
-        client = FakeHttpClient({}, [])
+        http_client = AsyncMock()
 
-        keep_going = asyncio.run(b.handle_signalr_message({"type": 6}, ws, client))
+        keep_going = await b.handle_signalr_message({"type": 6}, ws, http_client)
         self.assertTrue(keep_going)
-        ws.send.assert_awaited_once_with('{"type": 6}\x1e')
+        ws.send.assert_awaited_once()
 
-        keep_going_close = asyncio.run(
-            b.handle_signalr_message({"type": 7, "error": "server shutdown"}, ws, client)
+        keep_going_after_close = await b.handle_signalr_message(
+            {"type": 7, "error": "server restart"}, ws, http_client
         )
-        self.assertFalse(keep_going_close)
+        self.assertFalse(keep_going_after_close)
+
+    async def test_p1_reconnect_recovers_missed_clipboard_update(self):
+        cfg = self.make_config(sync_on_connect=False)
+        b = bridge.SyncClipboardBridge(cfg)
+
+        client = AsyncMock()
+        client.get.side_effect = [
+            FakeResponse(200, {"Type": "Text", "Clipboard": "first", "File": ""}),
+            FakeResponse(200, {"Type": "Text", "Clipboard": "missed-during-disconnect", "File": ""}),
+        ]
+        client.post.return_value = FakeResponse(200)
+
+        # Session 1: initial connect receives one live event then closes
+        ws1 = FakeWebSocket(
+            handshake_reply="{}\x1e",
+            frames=['{"type":1,"target":"RemoteProfileChanged"}\x1e{"type":7}\x1e'],
+        )
+        await b.process_ws_session(ws1, client, is_reconnect=False)
+        self.assertEqual(client.post.await_count, 1)
+
+        # Session 2: reconnect recovers missed update automatically even with no live event
+        ws2 = FakeWebSocket(handshake_reply="{}\x1e", frames=[])
+        await b.process_ws_session(ws2, client, is_reconnect=True)
+        self.assertEqual(client.post.await_count, 2)
+
+    def test_dual_auth_and_url_derivation(self):
+        cfg = bridge.BridgeConfig.from_env(
+            {
+                "SC_URL": "https://clip.example.com/",
+                "SC_USER": "u",
+                "SC_PASS": "p",
+                "NTFY_URL": "https://ntfy.example.com/",
+                "NTFY_USER": "nu",
+                "NTFY_PASS": "np",
+            }
+        )
+        self.assertEqual(cfg.sc_ws_url, "wss://clip.example.com/SyncClipboardHub")
+        auth, mode = bridge.build_ntfy_auth(cfg.ntfy_token, cfg.ntfy_user, cfg.ntfy_pass)
+        self.assertEqual(mode, "basic")
+        self.assertTrue(auth.startswith("Basic "))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
-# Optional overlay when attaching bridges to an existing external Docker network
-# shared with ntfy and syncclipboard-server:
+# Optional compose overlay: attach bridges to an existing external Docker network
+# so they can talk to ntfy and syncclipboard-server via internal container hostnames.
+# Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.external-net.yml up -d --build
 services:
   syncclipboard-bridge:

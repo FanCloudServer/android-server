@@ -14,11 +14,10 @@ services:
       - NTFY_USER=${NTFY_USER:-}
       - NTFY_PASS=${NTFY_PASS:-}
       - NTFY_TOKEN=${NTFY_TOKEN:-}
-      - INLINE_CLIPBOARD_TEXT=${INLINE_CLIPBOARD_TEXT:-false}
-      - INLINE_TEXT_LIMIT=${INLINE_TEXT_LIMIT:-3000}
-      - NTFY_CACHE=${NTFY_CACHE:-no}
+      - BRIDGE_INLINE_TEXT=${BRIDGE_INLINE_TEXT:-false}
+      - NTFY_NO_CACHE=${NTFY_NO_CACHE:-true}
+      - MAX_NTFY_PAYLOAD_BYTES=${MAX_NTFY_PAYLOAD_BYTES:-3800}
       - SYNC_ON_CONNECT=${SYNC_ON_CONNECT:-true}
-      - PUSH_RETRIES=${PUSH_RETRIES:-2}
 
   # 后续新增其他服务桥接器时，参照下面模板追加即可：
   # custom-service-bridge:
