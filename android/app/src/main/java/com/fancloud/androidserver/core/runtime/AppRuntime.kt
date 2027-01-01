@@ -10,7 +10,7 @@ object AppRuntime {
     /** Application-wide scope for short background HTTP tasks (survives translucent Activity finish). */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** Shared OkHttpClient for short-lived REST calls (SyncClipboard, future plugins). */
+    /** Shared OkHttpClient for REST calls and newBuilder() WebSocket derivation (reuses Dispatcher & ConnectionPool). */
     val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)

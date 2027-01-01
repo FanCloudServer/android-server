@@ -12,7 +12,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
@@ -95,7 +94,7 @@ class NtfyAlertsPlugin : BackgroundPlugin {
     @Composable
     override fun Content() {
         val items by records.collectAsState()
-        val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+        val timeFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
 
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
             Row(

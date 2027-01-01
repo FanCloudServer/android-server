@@ -18,6 +18,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.fancloud.androidserver.AndroidServerApp
 import com.fancloud.androidserver.MainActivity
+import com.fancloud.androidserver.core.runtime.AppRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -163,7 +164,8 @@ class UnifiedPushService : Service() {
 
         if (webSocket != null || !isConnecting.compareAndSet(false, true)) return
 
-        val client = OkHttpClient.Builder()
+        // Derive from shared OkHttpClient so Dispatcher and ConnectionPool are reused across reconnects
+        val client = AppRuntime.httpClient.newBuilder()
             .pingInterval(config.keepaliveSec, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
