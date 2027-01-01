@@ -3,7 +3,6 @@ name: Android CI
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
     paths:
       - 'android/**'
       - '.github/workflows/android-ci.yml'
@@ -16,7 +15,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  test-and-build:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -37,6 +36,9 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Run JVM unit tests and Android Lint
+        run: gradle testDebugUnitTest lintDebug --stacktrace
+
       - name: Prepare signing and version metadata
         id: meta
         env:
@@ -49,16 +51,7 @@ jobs:
 
           VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
           SHORT_SHA="${GITHUB_SHA:0:7}"
-
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-            VERSION_NAME="${GITHUB_REF_NAME#v}"
-            RELEASE_NAME="Android Server ${GITHUB_REF_NAME}"
-          else
-            RELEASE_TAG="latest"
-            VERSION_NAME="0.1.0-b${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
-            RELEASE_NAME="Android Server (Latest Build)"
-          fi
+          VERSION_NAME="0.1.0-b${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
 
           if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASSWORD}" ]; then
             KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
@@ -67,24 +60,12 @@ jobs:
             BUILD_TYPE="release"
             SIGNED="true"
             SIGN_LABEL="固定密钥签名 (Release · 支持无损覆盖安装)"
+            APK_NAME="android-server-latest.apk"
           else
             BUILD_TYPE="debug"
             SIGNED="false"
             SIGN_LABEL="临时调试签名 (Debug 回退 · 配置 Secrets 后将自动切换为固定签名)"
-          fi
-
-          if [ "${RELEASE_TAG}" = "latest" ]; then
-            if [ "${SIGNED}" = "true" ]; then
-              APK_NAME="android-server-latest.apk"
-            else
-              APK_NAME="android-server-latest-debug.apk"
-            fi
-          else
-            if [ "${SIGNED}" = "true" ]; then
-              APK_NAME="android-server-${RELEASE_TAG}.apk"
-            else
-              APK_NAME="android-server-${RELEASE_TAG}-debug.apk"
-            fi
+            APK_NAME="android-server-latest-debug.apk"
           fi
 
           echo "VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
@@ -94,15 +75,13 @@ jobs:
             echo "build_type=${BUILD_TYPE}"
             echo "signed=${SIGNED}"
             echo "sign_label=${SIGN_LABEL}"
-            echo "release_tag=${RELEASE_TAG}"
-            echo "release_name=${RELEASE_NAME}"
             echo "version_code=${VERSION_CODE}"
             echo "version_name=${VERSION_NAME}"
             echo "apk_name=${APK_NAME}"
             echo "short_sha=${SHORT_SHA}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Build APK
+      - name: Build APK & SHA256 checksum
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -119,32 +98,34 @@ jobs:
 
           mkdir -p build/release-out
           cp "${SRC_APK}" "build/release-out/${{ steps.meta.outputs.apk_name }}"
-          ls -lh "build/release-out/${{ steps.meta.outputs.apk_name }}"
+          (cd build/release-out && sha256sum "${{ steps.meta.outputs.apk_name }}" > SHA256SUMS.txt)
+          cat build/release-out/SHA256SUMS.txt
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-server-${{ steps.meta.outputs.build_type }}-apk
-          path: android/build/release-out/*.apk
+          path: android/build/release-out/*
           retention-days: 14
 
       - name: Clean up fallback debug APK on latest release once signed
-        if: github.event_name != 'pull_request' && steps.meta.outputs.release_tag == 'latest' && steps.meta.outputs.signed == 'true'
+        if: github.event_name != 'pull_request' && steps.meta.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete-asset latest android-server-latest-debug.apk --yes 2>/dev/null || true
 
-      - name: Publish GitHub Release
+      - name: Publish Rolling Latest Release
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.release_tag }}
-          name: ${{ steps.meta.outputs.release_name }}
+          tag_name: latest
+          name: Android Server (Latest Build)
           make_latest: true
-          files: android/build/release-out/*.apk
+          files: android/build/release-out/*
           body: |
             - **版本**: `${{ steps.meta.outputs.version_name }}` (`versionCode: ${{ steps.meta.outputs.version_code }}`)
             - **提交**: `${{ steps.meta.outputs.short_sha }}`
             - **签名状态**: ${{ steps.meta.outputs.sign_label }}
-            - **安装文件**: `${{ steps.meta.outputs.apk_name }}`
+            - **校验文件**: 已附带 `SHA256SUMS.txt`
+            - **质检状态**: `testDebugUnitTest` & `lintDebug` 已通过

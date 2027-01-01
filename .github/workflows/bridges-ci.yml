@@ -23,10 +23,23 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install bridge dependencies
+        run: pip install -r server/bridges/syncclipboard-bridge/requirements.txt
+
       - name: Check Python syntax for all bridges
         run: |
           python -m py_compile server/bridges/syncclipboard-bridge/bridge.py
           python -m py_compile server/bridges/_template/bridge.py
+
+      - name: Run bridge unit tests
+        run: python -m unittest discover -s server/bridges/syncclipboard-bridge/tests -v
+
+      - name: Validate Docker Compose manifests (standalone & external-net overlay)
+        run: |
+          cp server/.env.example server/.env
+          docker compose -f server/docker-compose.yml config > /dev/null
+          docker compose -f server/docker-compose.yml -f server/docker-compose.external-net.yml config > /dev/null
+          rm -f server/.env
 
       - name: Build syncclipboard-bridge Docker image (dry-run)
         run: docker build -t syncclipboard-bridge:ci server/bridges/syncclipboard-bridge
