@@ -11,7 +11,7 @@
 ```text
 android-server/
 ├── .github/workflows/
-│   ├── android-ci.yml                 # 推送自动编译 Debug APK 并上传 Artifact
+│   ├── android-ci.yml                 # 固定密钥签名构建 APK 并自动发布到 GitHub Releases
 │   └── bridges-ci.yml                 # Sidecar 桥接脚本语法与 Docker 构建校验
 ├── server/
 │   ├── docker-compose.yml             # 桥接服务编排
@@ -51,15 +51,20 @@ docker compose up -d --build
 - **ntfy 鉴权（双模式）**：填写 `NTFY_USER` + `NTFY_PASS`（Basic Auth）或 `NTFY_TOKEN`（Bearer Token）任一种即可；同时填写时优先使用 Token。
 - 确保 `docker-compose.yml` 中的外部网络名与你现有的 `ntfy`、`syncclipboard-server` 容器所在网络一致（若均填写公网 `https://` 地址则无需共享内网）。
 
-### 2. 安装并配置 Android 端
+### 2. 下载并安装 Android 端（GitHub Releases）
 
-1. 从仓库 **Actions** 页面下载自动构建的 `android-server-debug-apk`（或在本地 `android/` 目录运行 `gradle assembleDebug` 编译）。
-2. 打开 App，在 **「设置」** Tab 中按官方习惯直接填写：
+1. 打开仓库的 **Releases** 页面，直接下载最新 `.apk` 安装到手机（每次推送到 `main` 会自动更新 `latest` Release；推送 `v*` 标签会创建独立版本 Release）。
+2. 为支持后续版本**无损覆盖安装**（不丢失已填配置），建议在仓库 `Settings -> Secrets and variables -> Actions` 配置以下 4 个 Secrets（未配置时 CI 会自动回退为 Debug 包）：
+   - `KEYSTORE_BASE64`：`.jks` 签名文件的 Base64 编码
+   - `KEYSTORE_PASSWORD`：Keystore 密码
+   - `KEY_ALIAS`：密钥别名（如 `androidserver`）
+   - `KEY_PASSWORD`：密钥密码
+3. 打开 App，在 **「设置」** Tab 中按官方习惯直接填写：
    - **ntfy 服务器地址**：直接填 `https://ntfy.你的域名`（底层自动转换为 `wss://`）。
    - **ntfy 鉴权**：填「用户名 + 密码」或「Access Token」均可（两者都填时优先使用 Token）。
    - **SyncClipboard 地址与账号密码**：填 `https://clip.你的域名` 与对应凭据。
-3. 点击 **「保存配置并重连」**，授予通知权限，并在手机系统设置中为本 App 开启「自启动 + 电池无限制 + 多任务锁定」。
-4. 在下拉控制中心添加 **「传剪贴板」** 快捷磁贴。
+4. 点击 **「保存配置并重连」**，授予通知权限，并在手机系统设置中为本 App 开启「自启动 + 电池无限制 + 多任务锁定」。
+5. 在下拉控制中心添加 **「传剪贴板」** 快捷磁贴。
 
 ---
 

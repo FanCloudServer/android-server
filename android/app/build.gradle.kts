@@ -4,6 +4,16 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val envStoreFile = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+val envStorePass = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val envKeyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val envKeyPass = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseSigning = envStoreFile != null &&
+    envStorePass != null &&
+    envKeyAlias != null &&
+    envKeyPass != null &&
+    file(envStoreFile).exists()
+
 android {
     namespace = "com.fancloud.androidserver"
     compileSdk = 35
@@ -12,8 +22,19 @@ android {
         applicationId = "com.fancloud.androidserver"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(envStoreFile!!)
+                storePassword = envStorePass
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPass
+            }
+        }
     }
 
     buildTypes {
@@ -24,6 +45,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
