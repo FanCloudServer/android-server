@@ -1,0 +1,32 @@
+services:
+  syncclipboard-bridge:
+    build: ./bridges/syncclipboard-bridge
+    container_name: android-server-clip-bridge
+    restart: unless-stopped
+    environment:
+      - SC_HTTP_URL=${SC_HTTP_URL}
+      - SC_WS_URL=${SC_WS_URL}
+      - SC_USER=${SC_USER}
+      - SC_PASS=${SC_PASS}
+      - NTFY_URL=${NTFY_URL}
+      - NTFY_TOPIC=${NTFY_CLIP_TOPIC:-sys-clip}
+      - NTFY_TOKEN=${NTFY_TOKEN}
+      - INLINE_TEXT_LIMIT=${INLINE_TEXT_LIMIT:-3500}
+    networks:
+      - shared-net
+
+  # 后续新增其他服务桥接器时，参照下面模板追加即可：
+  # custom-service-bridge:
+  #   build: ./bridges/custom-service-bridge
+  #   container_name: android-server-custom-bridge
+  #   restart: unless-stopped
+  #   environment:
+  #     - NTFY_URL=${NTFY_URL}
+  #     - NTFY_TOKEN=${NTFY_TOKEN}
+  #   networks:
+  #     - shared-net
+
+networks:
+  shared-net:
+    external: true
+    name: ${SHARED_DOCKER_NETWORK:-proxy-net}
