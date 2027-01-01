@@ -58,7 +58,7 @@ fun verifyHistoryFetch(
     entry: ClipboardEntry,
     profile: RemoteClipboardProfile,
 ): HistoryFetchOutcome {
-    val fetchedHash = ClipboardLoopGuard.computeHash(profile.type, profile.clipboard, profile.file)
+    val fetchedHash = profile.signalHash
     if (entry.sha256.isNotBlank() && fetchedHash != entry.sha256) {
         return HistoryFetchOutcome.RemoteOverwritten
     }
@@ -237,15 +237,9 @@ class ClipboardPlugin(
                                 busy = false
                                 res.onSuccess { profile ->
                                     if (profile.type == "Text" && profile.clipboard.isNotEmpty()) {
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm.setPrimaryClip(ClipData.newPlainText("SyncClipboard", profile.clipboard))
-                                        val fetchedHash = ClipboardLoopGuard.computeHash(
-                                            profile.type,
-                                            profile.clipboard,
-                                            profile.file,
-                                        )
-                                        cacheResolvedText(fetchedHash, profile.clipboard)
-                                        Toast.makeText(context, "已拉取并写入本机剪贴板", Toast.LENGTH_SHORT).show()
+                                        if (context.copyRemoteText(profile.clipboard, "已拉取并写入本机剪贴板")) {
+                                            cacheResolvedText(profile.signalHash, profile.clipboard)
+                                        }
                                     } else {
                                         Toast.makeText(context, "远端为 [${profile.type}] ${profile.file}", Toast.LENGTH_SHORT).show()
                                     }
@@ -279,9 +273,7 @@ class ClipboardPlugin(
                                 .clickable {
                                     val cached = item.resolvedText
                                     if (cached != null) {
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm.setPrimaryClip(ClipData.newPlainText("SyncClipboard", cached))
-                                        Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                                        context.copyRemoteText(cached, "已复制到剪贴板")
                                     } else if (item.remoteExpired) {
                                         Toast.makeText(
                                             context,
@@ -295,12 +287,9 @@ class ClipboardPlugin(
                                                 res.onSuccess { profile ->
                                                     when (val outcome = verifyHistoryFetch(item, profile)) {
                                                         is HistoryFetchOutcome.Matched -> {
-                                                            cacheResolvedText(item.sha256, outcome.text)
-                                                            val cm = context.getSystemService(ClipboardManager::class.java)
-                                                            cm.setPrimaryClip(
-                                                                ClipData.newPlainText("SyncClipboard", outcome.text),
-                                                            )
-                                                            Toast.makeText(context, "已拉取并复制到剪贴板", Toast.LENGTH_SHORT).show()
+                                                            if (context.copyRemoteText(outcome.text, "已拉取并复制到剪贴板")) {
+                                                                cacheResolvedText(item.sha256, outcome.text)
+                                                            }
                                                         }
                                                         HistoryFetchOutcome.RemoteOverwritten -> {
                                                             markRemoteExpired(item.sha256)
@@ -370,4 +359,18 @@ class ClipboardPlugin(
             }
         }
     }
+}
+
+// Android can reject large Binder transactions even after the download succeeded.
+internal fun Context.copyRemoteText(text: String, success: String): Boolean {
+    val message = try {
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("SyncClipboard", text))
+        success
+    } catch (_: RuntimeException) {
+        Toast.makeText(this, "系统无法写入剪贴板，文本可能过长", Toast.LENGTH_LONG).show()
+        return false
+    }
+    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    return true
 }

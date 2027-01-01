@@ -60,8 +60,7 @@ class ClipboardProxyActivity : Activity() {
                     withContext(Dispatchers.Main) {
                         res.onSuccess { p ->
                             if (p.type == "Text" && p.clipboard.isNotEmpty()) {
-                                cm.setPrimaryClip(ClipData.newPlainText("AndroidServer", p.clipboard))
-                                Toast.makeText(appCtx, "已拉取并复制远端最新文本", Toast.LENGTH_SHORT).show()
+                                appCtx.copyRemoteText(p.clipboard, "已拉取并复制远端最新文本")
                             } else {
                                 Toast.makeText(appCtx, "远端为 [${p.type}] ${p.file}", Toast.LENGTH_SHORT).show()
                             }

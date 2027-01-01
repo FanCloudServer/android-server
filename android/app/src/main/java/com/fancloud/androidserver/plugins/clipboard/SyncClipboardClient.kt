@@ -6,13 +6,7 @@ import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
-
-data class RemoteClipboardProfile(
-    val type: String,
-    val clipboard: String,
-    val file: String,
-)
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 object SyncClipboardClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -27,11 +21,7 @@ object SyncClipboardClient {
         val ticketId = ClipboardLoopGuard.beginLocalUpload(hash)
 
         return runCatching {
-            val payload = JSONObject().apply {
-                put("Type", "Text")
-                put("Clipboard", text)
-                put("File", "")
-            }.toString()
+            val payload = SyncClipboardProfile.encodeText(text)
 
             val req = Request.Builder()
                 .url("${config.normalizedSyncClipboardUrl()}/SyncClipboard.json")
@@ -66,12 +56,19 @@ object SyncClipboardClient {
         AppRuntime.httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val body = resp.body?.string().orEmpty()
-            val obj = JSONObject(body)
-            RemoteClipboardProfile(
-                type = obj.optString("Type").ifBlank { obj.optString("type", "Text") },
-                clipboard = obj.optString("Clipboard").ifBlank { obj.optString("clipboard") },
-                file = obj.optString("File").ifBlank { obj.optString("file") },
-            )
+            SyncClipboardProfile.decode(body) { name ->
+                val fileUrl = config.normalizedSyncClipboardUrl().toHttpUrl().newBuilder()
+                    .addPathSegment("file")
+                    .addPathSegment(name)
+                    .build()
+                val fileRequest = req.newBuilder().url(fileUrl).build()
+                AppRuntime.httpClient.newCall(fileRequest).execute().use { file ->
+                    if (!file.isSuccessful) error("长文本下载失败: HTTP ${file.code}")
+                    val source = file.body?.source() ?: error("长文本响应为空")
+                    require(!source.request(20L * 1024 * 1024 + 1)) { "长文本超过 20 MiB" }
+                    source.readByteArray()
+                }
+            }
         }
     }
 }

@@ -73,6 +73,8 @@ docker compose -f docker-compose.yml -f docker-compose.external-net.yml up -d --
 2. 打开 App 后默认进入 **「设置」** Tab，填入你的 `ntfy` `https://` 地址、账号密码（或 Token）、告警 Topics 与 `SyncClipboard` 信息，点击 **「保存配置并重连」**。
 3. 在手机系统设置中为本 App 开启「自启动 + 电池无限制 + 多任务锁定」，并在下拉控制中心添加 **「传剪贴板」** 快捷磁贴。
 
+Android 客户端兼容 SyncClipboard 3.3.6 的 `text`、`dataName` 和旧版 `Clipboard`、`File`。上传文本同时填写两套正文字段。对 `hasData=true` 的文本，客户端使用相同认证从 `file/{dataName}` 下载完整内容（最大 20 MiB），校验服务器提供的 SHA-256 及预览前缀；失败时保留本机剪贴板。历史记录匹配使用 Bridge 所见的预览与文件名，Bridge 也需支持对应服务端字段。
+
 ---
 
 ## 本地运行测试
