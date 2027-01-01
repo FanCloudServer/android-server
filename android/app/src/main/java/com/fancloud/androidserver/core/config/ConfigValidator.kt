@@ -86,4 +86,63 @@ object ConfigValidator {
 
         return ConfigValidationResult(errors)
     }
+
+    /**
+     * Section-level validation for the SyncClipboard settings sub-page so users can configure
+     * SyncClipboard independently even before finishing ntfy setup.
+     */
+    fun validateSyncClipboardSection(
+        config: ServerConfig,
+        pluginTopicConflicts: Map<String, List<String>> = emptyMap(),
+    ): ConfigValidationResult {
+        val errors = mutableListOf<String>()
+        val scUrl = config.normalizedSyncClipboardUrl()
+        if (scUrl.isNotEmpty()) {
+            if (!isValidUri(scUrl, HTTP_SCHEMES)) {
+                errors += "SyncClipboard 地址格式无效，请使用合法的 https:// 或 http:// 地址"
+            }
+            if (config.syncClipboardPass.isNotEmpty() && config.syncClipboardUser.isBlank()) {
+                errors += "填写 SyncClipboard 密码时必须同时填写用户名"
+            }
+        }
+        val clipTopic = config.clipTopic.trim()
+        if (clipTopic.isNotEmpty() && !isValidTopic(clipTopic)) {
+            errors += "剪贴板 Topic 格式无效：$clipTopic（仅允许字母、数字、_、-）"
+        }
+        val alertTopics = config.parsedAlertTopics()
+        if (clipTopic.isNotEmpty() && clipTopic in alertTopics) {
+            errors += "主题冲突：剪贴板专属 Topic「$clipTopic」不能同时出现在告警 Topics 中"
+        }
+        pluginTopicConflicts.forEach { (topic, names) ->
+            if (topic != clipTopic || clipTopic !in alertTopics) {
+                errors += "插件主题冲突：「$topic」被多个插件订阅（${names.joinToString("、")}）"
+            }
+        }
+        return ConfigValidationResult(errors)
+    }
+
+    /**
+     * Section-level validation for the Alerts topics sub-page.
+     */
+    fun validateAlertsSection(
+        config: ServerConfig,
+        pluginTopicConflicts: Map<String, List<String>> = emptyMap(),
+    ): ConfigValidationResult {
+        val errors = mutableListOf<String>()
+        val alertTopics = config.parsedAlertTopics()
+        val clipTopic = config.clipTopic.trim()
+        val invalid = alertTopics.filterNot { isValidTopic(it) }
+        if (invalid.isNotEmpty()) {
+            errors += "告警 Topics 包含非法名称：${invalid.joinToString(", ")}（仅允许字母、数字、_、-）"
+        }
+        if (clipTopic.isNotEmpty() && clipTopic in alertTopics) {
+            errors += "主题冲突：剪贴板专属 Topic「$clipTopic」不能同时出现在告警 Topics 中"
+        }
+        pluginTopicConflicts.forEach { (topic, names) ->
+            if (topic != clipTopic || clipTopic !in alertTopics) {
+                errors += "插件主题冲突：「$topic」被多个插件订阅（${names.joinToString("、")}）"
+            }
+        }
+        return ConfigValidationResult(errors)
+    }
 }

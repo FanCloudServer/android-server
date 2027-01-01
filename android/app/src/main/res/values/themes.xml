@@ -1,5 +1,9 @@
 <resources>
-    <style name="Theme.AndroidServer" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.AndroidServer" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
     <style name="Theme.AndroidServer.Translucent" parent="android:Theme.Translucent.NoTitleBar">
         <item name="android:windowAnimationStyle">@null</item>
     </style>
