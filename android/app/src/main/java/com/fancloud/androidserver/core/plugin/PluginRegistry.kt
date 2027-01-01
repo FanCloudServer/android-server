@@ -19,12 +19,42 @@ class PluginRegistry(
             .filter { it.isNotEmpty() }
             .toSet()
 
-    suspend fun dispatch(context: Context, message: NtfyMessage, config: ServerConfig) {
+    /** Detect topics claimed by more than one plugin to prevent routing ambiguity. */
+    fun findTopicConflicts(config: ServerConfig): Map<String, List<String>> {
+        val ownersByTopic = mutableMapOf<String, MutableList<String>>()
         for (plugin in plugins) {
-            val consumed = runCatching {
-                plugin.onMessage(context, message, config)
-            }.getOrDefault(false)
-            if (consumed) break
+            for (topic in plugin.subscribedTopics(config)) {
+                val clean = topic.trim()
+                if (clean.isNotEmpty()) {
+                    ownersByTopic.getOrPut(clean) { mutableListOf() }.add(plugin.displayName)
+                }
+            }
         }
+        return ownersByTopic.filterValues { it.size > 1 }
+    }
+
+    /**
+     * Dispatches a message sequentially through registered plugins.
+     * Returns true if dispatch completed without throwing; returns false on plugin exception
+     * so the connection coordinator does NOT advance the offline recovery checkpoint.
+     */
+    suspend fun dispatch(context: Context, message: NtfyMessage, config: ServerConfig): Boolean {
+        for (plugin in plugins) {
+            val consumed = try {
+                plugin.onMessage(context, message, config)
+            } catch (_: Exception) {
+                return false
+            }
+            if (consumed) return true
+        }
+        return true
+    }
+
+    fun resetByIds(ids: Set<String>) {
+        plugins.filter { it.id in ids }.forEach { it.onResetState() }
+    }
+
+    fun resetAll() {
+        plugins.forEach { it.onResetState() }
     }
 }

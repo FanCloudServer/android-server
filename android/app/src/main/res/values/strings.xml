@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">Android Server</string>
     <string name="tile_upload_clipboard">传剪贴板</string>
+    <string name="share_to_clipboard">同步到电脑剪贴板</string>
 </resources>

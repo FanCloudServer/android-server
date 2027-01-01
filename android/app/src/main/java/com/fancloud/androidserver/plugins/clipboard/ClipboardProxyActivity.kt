@@ -3,7 +3,6 @@ package com.fancloud.androidserver.plugins.clipboard
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -14,9 +13,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Translucent zero-animation proxy Activity to satisfy Android 10+ window focus
- * requirements for clipboard read/write when triggered from QS Tile or Notification actions.
- * Also handles Android Share Menu (ACTION_SEND text/plain).
+ * Internal-only (android:exported="false") translucent focus proxy Activity to satisfy
+ * Android 10+ window focus requirements for clipboard read/write when triggered from
+ * internal QS Tile or Foreground Notification actions.
+ *
+ * External share intents are strictly isolated in [ClipboardShareActivity].
  */
 class ClipboardProxyActivity : Activity() {
 
@@ -31,17 +32,6 @@ class ClipboardProxyActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Share menu doesn't require clipboard focus; upload immediately and finish
-        if (intent?.action == Intent.ACTION_SEND) {
-            handled = true
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            if (sharedText.isNotBlank()) {
-                uploadInBackground(sharedText)
-            } else {
-                Toast.makeText(applicationContext, "分享内容为空", Toast.LENGTH_SHORT).show()
-            }
-            finishSilently()
-        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -71,7 +61,9 @@ class ClipboardProxyActivity : Activity() {
                         res.onSuccess { p ->
                             if (p.type == "Text" && p.clipboard.isNotEmpty()) {
                                 cm.setPrimaryClip(ClipData.newPlainText("AndroidServer", p.clipboard))
-                                Toast.makeText(appCtx, "已拉取并复制最新文本", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(appCtx, "已拉取并复制远端最新文本", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(appCtx, "远端为 [${p.type}] ${p.file}", Toast.LENGTH_SHORT).show()
                             }
                         }.onFailure { err ->
                             Toast.makeText(appCtx, "拉取失败: ${err.message}", Toast.LENGTH_SHORT).show()

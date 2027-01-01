@@ -17,27 +17,37 @@ data class RemoteClipboardProfile(
 object SyncClipboardClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun uploadText(config: ServerConfig, text: String): Result<String> = runCatching {
-        require(config.isSyncClipboardConfigured()) { "SyncClipboard 未配置" }
+    fun uploadText(config: ServerConfig, text: String): Result<String> {
+        if (!config.isSyncClipboardConfigured()) {
+            return Result.failure(IllegalStateException("SyncClipboard 未配置"))
+        }
 
         val hash = ClipboardLoopGuard.computeHash("Text", text, "")
-        ClipboardLoopGuard.markLocalUpload(hash)
+        // Reserve ticket before network call so fast echoes are caught; roll back immediately on failure
+        val ticketId = ClipboardLoopGuard.beginLocalUpload(hash)
 
-        val payload = JSONObject().apply {
-            put("Type", "Text")
-            put("Clipboard", text)
-            put("File", "")
-        }.toString()
+        return runCatching {
+            val payload = JSONObject().apply {
+                put("Type", "Text")
+                put("Clipboard", text)
+                put("File", "")
+            }.toString()
 
-        val req = Request.Builder()
-            .url("${config.syncClipboardUrl}/SyncClipboard.json")
-            .header("Authorization", Credentials.basic(config.syncClipboardUser, config.syncClipboardPass))
-            .put(payload.toRequestBody(jsonMediaType))
-            .build()
+            val req = Request.Builder()
+                .url("${config.normalizedSyncClipboardUrl()}/SyncClipboard.json")
+                .header(
+                    "Authorization",
+                    Credentials.basic(config.syncClipboardUser, config.syncClipboardPass, Charsets.UTF_8),
+                )
+                .put(payload.toRequestBody(jsonMediaType))
+                .build()
 
-        AppRuntime.httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            hash
+            AppRuntime.httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                hash
+            }
+        }.onFailure {
+            ClipboardLoopGuard.cancelLocalUpload(ticketId)
         }
     }
 
@@ -45,8 +55,11 @@ object SyncClipboardClient {
         require(config.isSyncClipboardConfigured()) { "SyncClipboard 未配置" }
 
         val req = Request.Builder()
-            .url("${config.syncClipboardUrl}/SyncClipboard.json")
-            .header("Authorization", Credentials.basic(config.syncClipboardUser, config.syncClipboardPass))
+            .url("${config.normalizedSyncClipboardUrl()}/SyncClipboard.json")
+            .header(
+                "Authorization",
+                Credentials.basic(config.syncClipboardUser, config.syncClipboardPass, Charsets.UTF_8),
+            )
             .get()
             .build()
 

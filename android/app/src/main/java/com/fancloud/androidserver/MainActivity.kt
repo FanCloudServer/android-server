@@ -20,8 +20,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.fancloud.androidserver.core.config.ConfigValidator
 import com.fancloud.androidserver.core.config.ServerConfig
-import com.fancloud.androidserver.core.config.ServerConfigStore
 import com.fancloud.androidserver.core.connection.UnifiedPushService
 
 class MainActivity : ComponentActivity() {
@@ -42,7 +42,8 @@ class MainActivity : ComponentActivity() {
         }
 
         val app = application as AndroidServerApp
-        if (app.configStore.current.isNtfyConfigured()) {
+        val cfg = app.configStore.current
+        if (cfg.isNtfyConfigured() && app.pluginRegistry.allSubscribedTopics(cfg).isNotEmpty()) {
             UnifiedPushService.start(this)
         }
 
@@ -59,7 +60,12 @@ class MainActivity : ComponentActivity() {
 private fun MainShell(app: AndroidServerApp) {
     val plugins = app.pluginRegistry.plugins
     val connStatus by UnifiedPushService.status.collectAsState()
-    var selectedTab by remember { mutableStateOf(plugins.firstOrNull()?.id ?: "settings") }
+    val initialTab = if (app.configStore.current.isNtfyConfigured()) {
+        plugins.firstOrNull()?.id ?: "settings"
+    } else {
+        "settings"
+    }
+    var selectedTab by remember { mutableStateOf(initialTab) }
 
     Scaffold(
         topBar = {
@@ -104,15 +110,16 @@ private fun MainShell(app: AndroidServerApp) {
             if (activePlugin != null) {
                 activePlugin.Content()
             } else {
-                SettingsScreen(app.configStore)
+                SettingsScreen(app)
             }
         }
     }
 }
 
 @Composable
-private fun SettingsScreen(configStore: ServerConfigStore) {
+private fun SettingsScreen(app: AndroidServerApp) {
     val context = LocalContext.current
+    val configStore = app.configStore
     val saved by configStore.config.collectAsState()
     val status by UnifiedPushService.status.collectAsState()
 
@@ -127,6 +134,7 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
     var scUser by remember(saved) { mutableStateOf(saved.syncClipboardUser) }
     var scPass by remember(saved) { mutableStateOf(saved.syncClipboardPass) }
     var autoStart by remember(saved) { mutableStateOf(saved.autoStartOnBoot) }
+    var validationErrors by remember { mutableStateOf<List<String>>(emptyList()) }
 
     Column(
         modifier = Modifier
@@ -141,9 +149,34 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
                 Spacer(Modifier.height(4.dp))
                 Text("状态: ${status.detail}", style = MaterialTheme.typography.bodySmall)
                 Text("鉴权模式: ${saved.ntfyAuthModeLabel()}", style = MaterialTheme.typography.bodySmall)
-                Text("长连接地址: ${saved.resolvedNtfyWsUrl()}", style = MaterialTheme.typography.bodySmall)
-                Text("已合并订阅: ${status.activeTopics.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "长连接地址: ${saved.resolvedNtfyWsUrl().ifBlank { "未配置" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text("已合并订阅: ${status.activeTopics.joinToString(", ").ifBlank { "无" }}", style = MaterialTheme.typography.bodySmall)
                 Text("本次启动重连次数: ${status.reconnectCount}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        if (validationErrors.isNotEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "配置校验未通过",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    validationErrors.forEach { err ->
+                        Text(
+                            "• $err",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                }
             }
         }
 
@@ -151,7 +184,8 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
         OutlinedTextField(
             value = ntfyUrl,
             onValueChange = { ntfyUrl = it },
-            label = { Text("ntfy 服务器地址 (https://...，自动转 wss://)") },
+            label = { Text("ntfy 服务器地址 (自动转 wss://)") },
+            placeholder = { Text("https://ntfy.example.com") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -173,7 +207,7 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
         OutlinedTextField(
             value = ntfyToken,
             onValueChange = { ntfyToken = it },
-            label = { Text("ntfy Access Token（选填，填写后优先于账号密码）") },
+            label = { Text("ntfy Access Token（选填，优先于账号密码）") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
@@ -182,20 +216,22 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
             value = alertTopics,
             onValueChange = { alertTopics = it },
             label = { Text("告警 Topics（逗号分隔）") },
+            placeholder = { Text("alerts,ops") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = clipTopic,
             onValueChange = { clipTopic = it },
-            label = { Text("剪贴板专属 Topic") },
+            label = { Text("剪贴板专属 Topic（不可与告警重名）") },
+            placeholder = { Text("sys-clip") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = keepaliveSec,
             onValueChange = { keepaliveSec = it.filter(Char::isDigit) },
-            label = { Text("心跳间隔（秒，建议 60~90）") },
+            label = { Text("心跳间隔（30~180 秒，建议 60~90）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -205,7 +241,8 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
         OutlinedTextField(
             value = scUrl,
             onValueChange = { scUrl = it },
-            label = { Text("SyncClipboard 地址 (https://...)") },
+            label = { Text("SyncClipboard 地址") },
+            placeholder = { Text("https://clip.example.com") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -236,23 +273,38 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
         Button(
             modifier = Modifier.fillMaxWidth(),
             onClick = {
-                configStore.save(
-                    ServerConfig(
-                        ntfyUrl = ntfyUrl,
-                        ntfyUser = ntfyUser,
-                        ntfyPass = ntfyPass,
-                        ntfyToken = ntfyToken,
-                        alertTopicsCsv = alertTopics,
-                        clipTopic = clipTopic,
-                        keepaliveSec = keepaliveSec.toLongOrNull() ?: 75L,
-                        syncClipboardUrl = scUrl,
-                        syncClipboardUser = scUser,
-                        syncClipboardPass = scPass,
-                        autoStartOnBoot = autoStart,
-                    ),
+                val candidate = ServerConfig(
+                    ntfyUrl = ntfyUrl,
+                    ntfyUser = ntfyUser,
+                    ntfyPass = ntfyPass,
+                    ntfyToken = ntfyToken,
+                    alertTopicsCsv = alertTopics,
+                    clipTopic = clipTopic,
+                    keepaliveSec = keepaliveSec.toLongOrNull() ?: -1L,
+                    syncClipboardUrl = scUrl,
+                    syncClipboardUser = scUser,
+                    syncClipboardPass = scPass,
+                    autoStartOnBoot = autoStart,
                 )
+
+                val conflicts = app.pluginRegistry.findTopicConflicts(candidate)
+                val result = ConfigValidator.validate(candidate, conflicts)
+                if (!result.isValid) {
+                    validationErrors = result.errors
+                    return@Button
+                }
+                validationErrors = emptyList()
+
+                val diff = configStore.save(candidate)
+                if (diff.ntfyAccountChanged) {
+                    app.checkpointStore.clear()
+                    app.pluginRegistry.resetAll()
+                } else if (diff.clipboardAccountChanged) {
+                    app.pluginRegistry.resetByIds(setOf("clipboard"))
+                }
+
                 UnifiedPushService.start(context, reconnect = true)
-                Toast.makeText(context, "配置已保存，正在重连单通道...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "配置已加密保存，正在重连单通道...", Toast.LENGTH_SHORT).show()
             },
         ) {
             Text("保存配置并重连")

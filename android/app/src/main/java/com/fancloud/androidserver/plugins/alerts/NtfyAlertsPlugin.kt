@@ -1,8 +1,11 @@
 package com.fancloud.androidserver.plugins.alerts
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -12,9 +15,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.NtfyMessage
 import com.fancloud.androidserver.core.plugin.BackgroundPlugin
@@ -68,7 +73,18 @@ class NtfyAlertsPlugin : BackgroundPlugin {
         return true
     }
 
+    override fun onResetState() {
+        records.value = emptyList()
+    }
+
     private fun postNotification(context: Context, record: AlertRecord) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
         val nm = context.getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
             nm.createNotificationChannel(
@@ -94,7 +110,7 @@ class NtfyAlertsPlugin : BackgroundPlugin {
     @Composable
     override fun Content() {
         val items by records.collectAsState()
-        val timeFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+        val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
             Row(

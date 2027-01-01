@@ -5,16 +5,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Credentials
+import java.security.MessageDigest
+
+data class ConfigSaveDiff(
+    val ntfyAccountChanged: Boolean,
+    val clipboardAccountChanged: Boolean,
+)
 
 data class ServerConfig(
-    val ntfyUrl: String = "https://ntfy.example.com",
+    val ntfyUrl: String = "",
     val ntfyUser: String = "",
     val ntfyPass: String = "",
     val ntfyToken: String = "",
-    val alertTopicsCsv: String = "alerts,ops",
+    val alertTopicsCsv: String = "",
     val clipTopic: String = "sys-clip",
     val keepaliveSec: Long = 75L,
-    val syncClipboardUrl: String = "https://clip.example.com",
+    val syncClipboardUrl: String = "",
     val syncClipboardUser: String = "",
     val syncClipboardPass: String = "",
     val autoStartOnBoot: Boolean = true,
@@ -27,6 +33,8 @@ data class ServerConfig(
 
     fun normalizedNtfyUrl(): String = ntfyUrl.trim().trimEnd('/')
 
+    fun normalizedSyncClipboardUrl(): String = syncClipboardUrl.trim().trimEnd('/')
+
     /**
      * Automatically converts https:// -> wss:// and http:// -> ws:// so users can
      * enter standard ntfy server URLs just like the official ntfy client.
@@ -38,21 +46,12 @@ data class ServerConfig(
             raw.startsWith("http://", ignoreCase = true) -> "ws://" + raw.substring(7)
             raw.startsWith("wss://", ignoreCase = true) -> "wss://" + raw.substring(6)
             raw.startsWith("ws://", ignoreCase = true) -> "ws://" + raw.substring(5)
-            raw.isNotEmpty() -> "wss://$raw"
             else -> ""
         }
     }
 
-    fun isNtfyConfigured(): Boolean {
-        val raw = normalizedNtfyUrl()
-        return when {
-            raw.startsWith("https://", ignoreCase = true) -> raw.length > 8
-            raw.startsWith("http://", ignoreCase = true) -> raw.length > 7
-            raw.startsWith("wss://", ignoreCase = true) -> raw.length > 6
-            raw.startsWith("ws://", ignoreCase = true) -> raw.length > 5
-            else -> false
-        }
-    }
+    fun isNtfyConfigured(): Boolean =
+        ConfigValidator.isValidUri(normalizedNtfyUrl(), ConfigValidator.NTFY_SCHEMES)
 
     /**
      * Dual auth mode matching official ntfy:
@@ -73,12 +72,31 @@ data class ServerConfig(
     }
 
     fun isSyncClipboardConfigured(): Boolean =
-        (syncClipboardUrl.startsWith("http://", ignoreCase = true) ||
-            syncClipboardUrl.startsWith("https://", ignoreCase = true)) &&
+        ConfigValidator.isValidUri(normalizedSyncClipboardUrl(), ConfigValidator.HTTP_SCHEMES) &&
             syncClipboardUser.isNotBlank()
+
+    fun ntfyAccountFingerprint(): String =
+        sha256("${resolvedNtfyWsUrl()}|${ntfyUser.trim()}|${ntfyToken.trim()}")
+
+    fun clipboardAccountFingerprint(): String =
+        sha256("${normalizedSyncClipboardUrl()}|${syncClipboardUser.trim()}|${clipTopic.trim()}")
+
+    fun subscriptionScopeFingerprint(topics: Set<String>): String =
+        sha256("${ntfyAccountFingerprint()}|${topics.sorted().joinToString(",")}")
+
+    companion object {
+        private fun sha256(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+    }
 }
 
-class ServerConfigStore(context: Context) {
+class ServerConfigStore(
+    context: Context,
+    private val secretCipher: SecretCipher = AndroidKeystoreSecretCipher(),
+) {
     private val prefs = context.getSharedPreferences("android_server_cfg", Context.MODE_PRIVATE)
     private val _config = MutableStateFlow(load())
     val config: StateFlow<ServerConfig> = _config.asStateFlow()
@@ -87,48 +105,74 @@ class ServerConfigStore(context: Context) {
         get() = _config.value
 
     private fun load(): ServerConfig {
-        // Backwards compatible with earlier builds that stored ntfy_ws_url
         val storedUrl = prefs.getString("ntfy_url", null)
             ?: prefs.getString("ntfy_ws_url", null)
-            ?: "https://ntfy.example.com"
+            ?: ""
 
-        return ServerConfig(
+        val decNtfyPass = secretCipher.decrypt(prefs.getString("ntfy_pass", "") ?: "")
+        val decNtfyToken = secretCipher.decrypt(prefs.getString("ntfy_token", "") ?: "")
+        val decScPass = secretCipher.decrypt(prefs.getString("sc_pass", "") ?: "")
+
+        val loaded = ServerConfig(
             ntfyUrl = storedUrl,
             ntfyUser = prefs.getString("ntfy_user", "") ?: "",
-            ntfyPass = prefs.getString("ntfy_pass", "") ?: "",
-            ntfyToken = prefs.getString("ntfy_token", "") ?: "",
-            alertTopicsCsv = prefs.getString("alert_topics_csv", "alerts,ops") ?: "alerts,ops",
+            ntfyPass = decNtfyPass.value,
+            ntfyToken = decNtfyToken.value,
+            alertTopicsCsv = prefs.getString("alert_topics_csv", "") ?: "",
             clipTopic = prefs.getString("clip_topic", "sys-clip") ?: "sys-clip",
             keepaliveSec = prefs.getLong("keepalive_sec", 75L),
-            syncClipboardUrl = prefs.getString("sc_url", "https://clip.example.com") ?: "https://clip.example.com",
+            syncClipboardUrl = prefs.getString("sc_url", "") ?: "",
             syncClipboardUser = prefs.getString("sc_user", "") ?: "",
-            syncClipboardPass = prefs.getString("sc_pass", "") ?: "",
+            syncClipboardPass = decScPass.value,
             autoStartOnBoot = prefs.getBoolean("auto_start_boot", true),
         )
+
+        // Immediately migrate any legacy plaintext credentials to Keystore-encrypted storage
+        if (decNtfyPass.needsMigration || decNtfyToken.needsMigration || decScPass.needsMigration) {
+            persistSecretsOnly(loaded)
+        }
+        return loaded
     }
 
-    fun save(newConfig: ServerConfig) {
+    private fun persistSecretsOnly(cfg: ServerConfig) {
+        prefs.edit()
+            .putString("ntfy_pass", secretCipher.encrypt(cfg.ntfyPass))
+            .putString("ntfy_token", secretCipher.encrypt(cfg.ntfyToken))
+            .putString("sc_pass", secretCipher.encrypt(cfg.syncClipboardPass))
+            .apply()
+    }
+
+    fun save(newConfig: ServerConfig): ConfigSaveDiff {
+        val previous = _config.value
         val cleaned = newConfig.copy(
             ntfyUrl = newConfig.ntfyUrl.trim().trimEnd('/'),
             ntfyUser = newConfig.ntfyUser.trim(),
             ntfyToken = newConfig.ntfyToken.trim(),
+            alertTopicsCsv = newConfig.parsedAlertTopics().joinToString(","),
             clipTopic = newConfig.clipTopic.trim(),
+            keepaliveSec = newConfig.keepaliveSec.coerceIn(30L, 180L),
             syncClipboardUrl = newConfig.syncClipboardUrl.trim().trimEnd('/'),
             syncClipboardUser = newConfig.syncClipboardUser.trim(),
         )
         prefs.edit()
             .putString("ntfy_url", cleaned.ntfyUrl)
+            .remove("ntfy_ws_url")
             .putString("ntfy_user", cleaned.ntfyUser)
-            .putString("ntfy_pass", cleaned.ntfyPass)
-            .putString("ntfy_token", cleaned.ntfyToken)
+            .putString("ntfy_pass", secretCipher.encrypt(cleaned.ntfyPass))
+            .putString("ntfy_token", secretCipher.encrypt(cleaned.ntfyToken))
             .putString("alert_topics_csv", cleaned.alertTopicsCsv)
             .putString("clip_topic", cleaned.clipTopic)
-            .putLong("keepalive_sec", cleaned.keepaliveSec.coerceIn(30L, 180L))
+            .putLong("keepalive_sec", cleaned.keepaliveSec)
             .putString("sc_url", cleaned.syncClipboardUrl)
             .putString("sc_user", cleaned.syncClipboardUser)
-            .putString("sc_pass", cleaned.syncClipboardPass)
+            .putString("sc_pass", secretCipher.encrypt(cleaned.syncClipboardPass))
             .putBoolean("auto_start_boot", cleaned.autoStartOnBoot)
             .apply()
         _config.value = cleaned
+
+        return ConfigSaveDiff(
+            ntfyAccountChanged = previous.ntfyAccountFingerprint() != cleaned.ntfyAccountFingerprint(),
+            clipboardAccountChanged = previous.clipboardAccountFingerprint() != cleaned.clipboardAccountFingerprint(),
+        )
     }
 }

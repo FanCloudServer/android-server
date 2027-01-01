@@ -21,28 +21,16 @@ import com.fancloud.androidserver.MainActivity
 import com.fancloud.androidserver.core.runtime.AppRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-
-data class ConnectionStatus(
-    val connected: Boolean = false,
-    val detail: String = "未启动",
-    val activeTopics: Set<String> = emptySet(),
-    val reconnectCount: Int = 0,
-)
 
 class UnifiedPushService : Service() {
 
@@ -61,11 +49,7 @@ class UnifiedPushService : Service() {
             val intent = Intent(context, UnifiedPushService::class.java).apply {
                 action = if (reconnect) ACTION_RECONNECT else ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun refreshNotification(context: Context) {
@@ -77,31 +61,17 @@ class UnifiedPushService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val isConnecting = AtomicBoolean(false)
-
-    private var wsClient: OkHttpClient? = null
-    private var webSocket: WebSocket? = null
-    private var retryJob: Job? = null
-    private var backoffSec = 2L
-    private var lastMessageId: String? = null
-    private var reconnectCount = 0
-
+    private lateinit var coordinator: ConnectionCoordinator
     private lateinit var wakeLock: PowerManager.WakeLock
     private lateinit var connectivityManager: ConnectivityManager
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            backoffSec = 2L
-            retryJob?.cancel()
-            connectWebSocket()
+            coordinator.onNetworkAvailable(network.networkHandle)
         }
 
         override fun onLost(network: Network) {
-            retryJob?.cancel()
-            webSocket?.cancel()
-            webSocket = null
-            isConnecting.set(false)
-            updateState(connected = false, detail = "等待网络恢复...")
+            coordinator.onNetworkLost(network.networkHandle)
         }
     }
 
@@ -114,6 +84,40 @@ class UnifiedPushService : Service() {
             setReferenceCounted(false)
         }
 
+        val app = application as AndroidServerApp
+        coordinator = ConnectionCoordinator(
+            scope = serviceScope,
+            wsFactory = createOkHttpFactory(),
+            checkpointStore = app.checkpointStore,
+            planProvider = {
+                val cfg = app.configStore.current
+                val topics = app.pluginRegistry.allSubscribedTopics(cfg)
+                if (!cfg.isNtfyConfigured() || topics.isEmpty()) {
+                    null
+                } else {
+                    ConnectionPlan(
+                        wsBaseUrl = cfg.resolvedNtfyWsUrl(),
+                        authHeader = cfg.ntfyAuthHeader(),
+                        topics = topics,
+                        keepaliveSec = cfg.keepaliveSec,
+                        scopeFingerprint = cfg.subscriptionScopeFingerprint(topics),
+                    )
+                }
+            },
+            messageHandler = { parsed ->
+                wakeLock.acquire(4_000L)
+                try {
+                    app.pluginRegistry.dispatch(applicationContext, parsed, app.configStore.current)
+                } finally {
+                    if (wakeLock.isHeld) wakeLock.release()
+                }
+            },
+            onStatusUpdated = { next ->
+                _status.value = next
+                updateNotificationOnly()
+            },
+        )
+
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -121,20 +125,58 @@ class UnifiedPushService : Service() {
         connectivityManager.registerNetworkCallback(req, networkCallback)
     }
 
+    private fun createOkHttpFactory(): PushWebSocketFactory =
+        PushWebSocketFactory { url, authHeader, keepaliveSec, callbacks ->
+            val client = AppRuntime.httpClient.newBuilder()
+                .pingInterval(keepaliveSec, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .apply {
+                    if (!authHeader.isNullOrBlank()) {
+                        header("Authorization", authHeader)
+                    }
+                }
+                .build()
+
+            val ws = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    callbacks.onOpen()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    callbacks.onMessage(text)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    callbacks.onClosed(code, reason)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    callbacks.onFailure(t.message ?: "unknown")
+                }
+            })
+
+            object : PushWebSocket {
+                override fun close(code: Int, reason: String) {
+                    ws.close(code, reason)
+                }
+
+                override fun cancel() {
+                    ws.cancel()
+                }
+            }
+        }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForeground()
 
         when (intent?.action) {
             ACTION_REFRESH_NOTIF -> updateNotificationOnly()
-            ACTION_RECONNECT -> {
-                retryJob?.cancel()
-                webSocket?.close(1000, "Config updated")
-                webSocket = null
-                isConnecting.set(false)
-                backoffSec = 2L
-                connectWebSocket()
-            }
-            else -> connectWebSocket()
+            ACTION_RECONNECT -> coordinator.reconnect()
+            else -> coordinator.start()
         }
         return START_STICKY
     }
@@ -150,102 +192,6 @@ class UnifiedPushService : Service() {
         } else {
             startForeground(STATUS_NOTIF_ID, notification)
         }
-    }
-
-    private fun connectWebSocket() {
-        val app = application as AndroidServerApp
-        val config = app.configStore.current
-        val topics = app.pluginRegistry.allSubscribedTopics(config)
-
-        if (!config.isNtfyConfigured() || topics.isEmpty()) {
-            updateState(connected = false, detail = "请先在设置中配置 ntfy 地址与 Topics", topics = topics)
-            return
-        }
-
-        if (webSocket != null || !isConnecting.compareAndSet(false, true)) return
-
-        // Derive from shared OkHttpClient so Dispatcher and ConnectionPool are reused across reconnects
-        val client = AppRuntime.httpClient.newBuilder()
-            .pingInterval(config.keepaliveSec, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .build()
-        wsClient = client
-
-        val wsBaseUrl = config.resolvedNtfyWsUrl()
-        val topicsPath = topics.joinToString(",")
-        val sinceQuery = lastMessageId?.let { "?since=$it" } ?: ""
-        val url = "$wsBaseUrl/$topicsPath/ws$sinceQuery"
-
-        val authHeader = config.ntfyAuthHeader()
-        val request = Request.Builder()
-            .url(url)
-            .apply {
-                if (!authHeader.isNullOrBlank()) {
-                    header("Authorization", authHeader)
-                }
-            }
-            .build()
-
-        updateState(connected = false, detail = "正在连接 ${topics.size} 个 Topic...", topics = topics)
-
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
-                isConnecting.set(false)
-                backoffSec = 2L
-                updateState(connected = true, detail = "已连接（单通道 · ${topics.size} Topics）", topics = topics)
-            }
-
-            override fun onMessage(ws: WebSocket, text: String) {
-                val parsed = NtfyMessage.parseOrNull(text) ?: return
-                if (parsed.id.isNotBlank()) {
-                    lastMessageId = parsed.id
-                }
-                serviceScope.launch {
-                    wakeLock.acquire(4_000L)
-                    try {
-                        app.pluginRegistry.dispatch(applicationContext, parsed, app.configStore.current)
-                        updateNotificationOnly()
-                    } finally {
-                        if (wakeLock.isHeld) wakeLock.release()
-                    }
-                }
-            }
-
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                handleDisconnect("已关闭 ($code)")
-            }
-
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                handleDisconnect("连接中断: ${t.message ?: "unknown"}")
-            }
-        })
-    }
-
-    private fun handleDisconnect(reason: String) {
-        isConnecting.set(false)
-        webSocket = null
-        reconnectCount++
-        updateState(connected = false, detail = "$reason，${backoffSec}s 后重连")
-        retryJob?.cancel()
-        retryJob = serviceScope.launch {
-            delay(backoffSec * 1_000L)
-            backoffSec = (backoffSec * 2).coerceAtMost(60L)
-            connectWebSocket()
-        }
-    }
-
-    private fun updateState(
-        connected: Boolean,
-        detail: String,
-        topics: Set<String> = _status.value.activeTopics,
-    ) {
-        _status.value = ConnectionStatus(
-            connected = connected,
-            detail = detail,
-            activeTopics = topics,
-            reconnectCount = reconnectCount,
-        )
-        updateNotificationOnly()
     }
 
     private fun updateNotificationOnly() {
@@ -277,9 +223,9 @@ class UnifiedPushService : Service() {
             .setContentText(text)
             .setContentIntent(openAppPi)
             .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_MIN)
 
-        // Collect quick actions contributed by plugins (Android displays up to 3 actions)
         app.pluginRegistry.plugins
             .flatMap { it.statusNotificationActions(this) }
             .take(3)
@@ -300,9 +246,8 @@ class UnifiedPushService : Service() {
     }
 
     override fun onDestroy() {
-        connectivityManager.unregisterNetworkCallback(networkCallback)
-        retryJob?.cancel()
-        webSocket?.close(1000, "Service destroyed")
+        runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+        coordinator.shutdown()
         serviceScope.cancel()
         super.onDestroy()
     }

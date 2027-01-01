@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -11,10 +12,13 @@
 
     <application
         android:name=".AndroidServerApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AndroidServer">
+        android:theme="@style/Theme.AndroidServer"
+        tools:targetApi="31">
 
         <activity
             android:name=".MainActivity"
@@ -31,7 +35,7 @@
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
 
-        <!-- Auto-start after reboot -->
+        <!-- Auto-start after reboot (system protected broadcast) -->
         <receiver
             android:name=".core.connection.BootReceiver"
             android:enabled="true"
@@ -41,11 +45,21 @@
             </intent-filter>
         </receiver>
 
-        <!-- Translucent focus proxy for Android 10+ clipboard read/write + Share menu -->
+        <!-- Internal-only translucent focus proxy for Android 10+ clipboard read/write (NEVER exported) -->
         <activity
             android:name=".plugins.clipboard.ClipboardProxyActivity"
             android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AndroidServer.Translucent" />
+
+        <!-- Isolated exported share target: ONLY handles ACTION_SEND text/plain, zero ClipboardManager access -->
+        <activity
+            android:name=".plugins.clipboard.ClipboardShareActivity"
+            android:excludeFromRecents="true"
             android:exported="true"
+            android:label="@string/share_to_clipboard"
             android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.AndroidServer.Translucent">
