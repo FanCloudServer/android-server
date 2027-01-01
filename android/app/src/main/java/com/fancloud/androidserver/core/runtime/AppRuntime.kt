@@ -1,0 +1,21 @@
+package com.fancloud.androidserver.core.runtime
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+object AppRuntime {
+    /** Application-wide scope for short background HTTP tasks (survives translucent Activity finish). */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Shared OkHttpClient for short-lived REST calls (SyncClipboard, future plugins). */
+    val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+}
