@@ -1,0 +1,32 @@
+name: Bridges CI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'server/**'
+      - '.github/workflows/bridges-ci.yml'
+  pull_request:
+    paths:
+      - 'server/**'
+  workflow_dispatch:
+
+jobs:
+  validate-bridges:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Python syntax for all bridges
+        run: |
+          python -m py_compile server/bridges/syncclipboard-bridge/bridge.py
+          python -m py_compile server/bridges/_template/bridge.py
+
+      - name: Build syncclipboard-bridge Docker image (dry-run)
+        run: docker build -t syncclipboard-bridge:ci server/bridges/syncclipboard-bridge
