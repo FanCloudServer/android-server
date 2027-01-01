@@ -2,27 +2,50 @@ package com.fancloud.androidserver
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.fancloud.androidserver.core.config.ConfigValidator
-import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.UnifiedPushService
+import com.fancloud.androidserver.plugins.alerts.NtfyAlertsPlugin
+import com.fancloud.androidserver.ui.components.AppTopHeader
+import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
+import com.fancloud.androidserver.ui.navigation.SettingsSubPage
+import com.fancloud.androidserver.ui.navigation.ShellNavigator
+import com.fancloud.androidserver.ui.navigation.ShellRoute
+import com.fancloud.androidserver.ui.screens.HubScreen
+import com.fancloud.androidserver.ui.screens.SettingsRouter
+import com.fancloud.androidserver.ui.theme.AndroidServerTheme
+import com.fancloud.androidserver.ui.theme.AppColors
 
 class MainActivity : ComponentActivity() {
 
@@ -32,6 +55,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT,
+            ),
+        )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -48,266 +82,214 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme {
+            AndroidServerTheme {
                 MainShell(app)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainShell(app: AndroidServerApp) {
     val plugins = app.pluginRegistry.plugins
-    val connStatus by UnifiedPushService.status.collectAsState()
-    val initialTab = if (app.configStore.current.isNtfyConfigured()) {
-        plugins.firstOrNull()?.id ?: "settings"
-    } else {
-        "settings"
+    val alertsPlugin = remember(plugins) {
+        plugins.filterIsInstance<NtfyAlertsPlugin>().firstOrNull()
     }
-    var selectedTab by remember { mutableStateOf(initialTab) }
+    val unreadAlerts by (alertsPlugin?.unreadCount ?: remember { mutableStateOf(0) }).collectAsState()
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("Android Server", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            connStatus.detail,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (connStatus.connected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                        )
+    var currentRoute by remember { mutableStateOf<ShellRoute>(ShellRoute.Hub) }
+
+    val navigator = remember {
+        object : ShellNavigator {
+            override fun openHub() {
+                currentRoute = ShellRoute.Hub
+            }
+
+            override fun openPlugin(pluginId: String) {
+                currentRoute = ShellRoute.PluginScreen(pluginId)
+            }
+
+            override fun openSettings(subPage: SettingsSubPage) {
+                currentRoute = ShellRoute.Settings(subPage)
+            }
+
+            override fun navigateBack() {
+                currentRoute = when (val r = currentRoute) {
+                    is ShellRoute.Settings -> {
+                        if (r.subPage != SettingsSubPage.Root) {
+                            ShellRoute.Settings(SettingsSubPage.Root)
+                        } else {
+                            ShellRoute.Hub
+                        }
                     }
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                plugins.forEach { plugin ->
-                    NavigationBarItem(
-                        selected = selectedTab == plugin.id,
-                        onClick = { selectedTab = plugin.id },
-                        icon = { Icon(plugin.icon, contentDescription = plugin.displayName) },
-                        label = { Text(plugin.displayName) },
+                    is ShellRoute.PluginScreen -> ShellRoute.Hub
+                    ShellRoute.Hub -> ShellRoute.Hub
+                }
+            }
+        }
+    }
+
+    BackHandler(enabled = currentRoute != ShellRoute.Hub) {
+        navigator.navigateBack()
+    }
+
+    val activePlugin = (currentRoute as? ShellRoute.PluginScreen)?.let { route ->
+        plugins.firstOrNull { it.id == route.pluginId }
+    }
+    val isTopLevelRoute = when (val r = currentRoute) {
+        ShellRoute.Hub -> true
+        is ShellRoute.Settings -> r.subPage == SettingsSubPage.Root
+        is ShellRoute.PluginScreen -> activePlugin?.pinnedToBottomBar == true
+    }
+
+    CompositionLocalProvider(LocalShellNavigator provides navigator) {
+        Scaffold(
+            containerColor = AppColors.Canvas,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                if (isTopLevelRoute) {
+                    FixedFourTabBottomBar(
+                        currentRoute = currentRoute,
+                        hasUnreadAlerts = unreadAlerts > 0,
+                        onSelect = { currentRoute = it },
                     )
                 }
-                NavigationBarItem(
-                    selected = selectedTab == "settings",
-                    onClick = { selectedTab = "settings" },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "设置") },
-                    label = { Text("设置") },
-                )
-            }
-        },
-    ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            val activePlugin = plugins.firstOrNull { it.id == selectedTab }
-            if (activePlugin != null) {
-                activePlugin.Content()
-            } else {
-                SettingsScreen(app)
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = innerPadding.calculateBottomPadding()),
+            ) {
+                when (val route = currentRoute) {
+                    ShellRoute.Hub -> HubScreen(app)
+                    is ShellRoute.Settings -> SettingsRouter(app, route.subPage)
+                    is ShellRoute.PluginScreen -> {
+                        val target = activePlugin
+                        if (target == null) {
+                            HubScreen(app)
+                        } else if (target.pinnedToBottomBar) {
+                            target.Content()
+                        } else {
+                            // Future unpinned plugins automatically get a full-screen detail shell with Back button
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                AppTopHeader(
+                                    title = target.displayName,
+                                    subtitle = target.description,
+                                    onBack = navigator::navigateBack,
+                                )
+                                Box(modifier = Modifier.weight(1f)) {
+                                    target.Content()
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+private data class NavTabSpec(
+    val label: String,
+    val route: ShellRoute,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val showBadgeDot: Boolean = false,
+)
+
 @Composable
-private fun SettingsScreen(app: AndroidServerApp) {
-    val context = LocalContext.current
-    val configStore = app.configStore
-    val saved by configStore.config.collectAsState()
-    val status by UnifiedPushService.status.collectAsState()
+private fun FixedFourTabBottomBar(
+    currentRoute: ShellRoute,
+    hasUnreadAlerts: Boolean,
+    onSelect: (ShellRoute) -> Unit,
+) {
+    val tabs = listOf(
+        NavTabSpec(
+            label = "总览",
+            route = ShellRoute.Hub,
+            selectedIcon = Icons.Rounded.Dashboard,
+            unselectedIcon = Icons.Outlined.Dashboard,
+        ),
+        NavTabSpec(
+            label = "剪贴板",
+            route = ShellRoute.PluginScreen("clipboard"),
+            selectedIcon = Icons.Rounded.ContentPaste,
+            unselectedIcon = Icons.Outlined.ContentPaste,
+        ),
+        NavTabSpec(
+            label = "通知",
+            route = ShellRoute.PluginScreen("alerts"),
+            selectedIcon = Icons.Rounded.Notifications,
+            unselectedIcon = Icons.Outlined.Notifications,
+            showBadgeDot = hasUnreadAlerts,
+        ),
+        NavTabSpec(
+            label = "设置",
+            route = ShellRoute.Settings(SettingsSubPage.Root),
+            selectedIcon = Icons.Rounded.Settings,
+            unselectedIcon = Icons.Outlined.Settings,
+        ),
+    )
 
-    var ntfyUrl by remember(saved) { mutableStateOf(saved.ntfyUrl) }
-    var ntfyUser by remember(saved) { mutableStateOf(saved.ntfyUser) }
-    var ntfyPass by remember(saved) { mutableStateOf(saved.ntfyPass) }
-    var ntfyToken by remember(saved) { mutableStateOf(saved.ntfyToken) }
-    var alertTopics by remember(saved) { mutableStateOf(saved.alertTopicsCsv) }
-    var clipTopic by remember(saved) { mutableStateOf(saved.clipTopic) }
-    var keepaliveSec by remember(saved) { mutableStateOf(saved.keepaliveSec.toString()) }
-    var scUrl by remember(saved) { mutableStateOf(saved.syncClipboardUrl) }
-    var scUser by remember(saved) { mutableStateOf(saved.syncClipboardUser) }
-    var scPass by remember(saved) { mutableStateOf(saved.syncClipboardPass) }
-    var autoStart by remember(saved) { mutableStateOf(saved.autoStartOnBoot) }
-    var validationErrors by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    Surface(
+        color = AppColors.SurfaceLowest,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text("连接诊断", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(4.dp))
-                Text("状态: ${status.detail}", style = MaterialTheme.typography.bodySmall)
-                Text("鉴权模式: ${saved.ntfyAuthModeLabel()}", style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "长连接地址: ${saved.resolvedNtfyWsUrl().ifBlank { "未配置" }}",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text("已合并订阅: ${status.activeTopics.joinToString(", ").ifBlank { "无" }}", style = MaterialTheme.typography.bodySmall)
-                Text("本次启动重连次数: ${status.reconnectCount}", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-
-        if (validationErrors.isNotEmpty()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth(),
+        Column {
+            HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        "配置校验未通过",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    validationErrors.forEach { err ->
+                tabs.forEach { tab ->
+                    val selected = currentRoute == tab.route
+                    val interaction = remember { MutableInteractionSource() }
+                    Column(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (selected) AppColors.SecondaryContainer else Color.Transparent,
+                            )
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null,
+                                onClick = { onSelect(tab.route) },
+                            )
+                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box {
+                            Icon(
+                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                contentDescription = tab.label,
+                                tint = if (selected) AppColors.OnSecondaryContainer else AppColors.InkMuted,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            if (tab.showBadgeDot && !selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(AppColors.Primary),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            "• $err",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) AppColors.OnSecondaryContainer else AppColors.InkMuted,
                         )
                     }
                 }
             }
-        }
-
-        Text("ntfy 单通道配置", style = MaterialTheme.typography.titleMedium)
-        OutlinedTextField(
-            value = ntfyUrl,
-            onValueChange = { ntfyUrl = it },
-            label = { Text("ntfy 服务器地址 (自动转 wss://)") },
-            placeholder = { Text("https://ntfy.example.com") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = ntfyUser,
-            onValueChange = { ntfyUser = it },
-            label = { Text("ntfy 用户名（账号密码模式，选填）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = ntfyPass,
-            onValueChange = { ntfyPass = it },
-            label = { Text("ntfy 密码（账号密码模式，选填）") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = ntfyToken,
-            onValueChange = { ntfyToken = it },
-            label = { Text("ntfy Access Token（选填，优先于账号密码）") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = alertTopics,
-            onValueChange = { alertTopics = it },
-            label = { Text("告警 Topics（逗号分隔）") },
-            placeholder = { Text("alerts,ops") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = clipTopic,
-            onValueChange = { clipTopic = it },
-            label = { Text("剪贴板专属 Topic（不可与告警重名）") },
-            placeholder = { Text("sys-clip") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = keepaliveSec,
-            onValueChange = { keepaliveSec = it.filter(Char::isDigit) },
-            label = { Text("心跳间隔（30~180 秒，建议 60~90）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        HorizontalDivider()
-        Text("SyncClipboard 配置", style = MaterialTheme.typography.titleMedium)
-        OutlinedTextField(
-            value = scUrl,
-            onValueChange = { scUrl = it },
-            label = { Text("SyncClipboard 地址") },
-            placeholder = { Text("https://clip.example.com") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = scUser,
-            onValueChange = { scUser = it },
-            label = { Text("用户名") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = scPass,
-            onValueChange = { scPass = it },
-            label = { Text("密码") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("开机自动拉起后台连接", modifier = Modifier.padding(top = 12.dp))
-            Switch(checked = autoStart, onCheckedChange = { autoStart = it })
-        }
-
-        Button(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                val candidate = ServerConfig(
-                    ntfyUrl = ntfyUrl,
-                    ntfyUser = ntfyUser,
-                    ntfyPass = ntfyPass,
-                    ntfyToken = ntfyToken,
-                    alertTopicsCsv = alertTopics,
-                    clipTopic = clipTopic,
-                    keepaliveSec = keepaliveSec.toLongOrNull() ?: -1L,
-                    syncClipboardUrl = scUrl,
-                    syncClipboardUser = scUser,
-                    syncClipboardPass = scPass,
-                    autoStartOnBoot = autoStart,
-                )
-
-                val conflicts = app.pluginRegistry.findTopicConflicts(candidate)
-                val result = ConfigValidator.validate(candidate, conflicts)
-                if (!result.isValid) {
-                    validationErrors = result.errors
-                    return@Button
-                }
-                validationErrors = emptyList()
-
-                val diff = configStore.save(candidate)
-                if (diff.ntfyAccountChanged) {
-                    app.checkpointStore.clear()
-                    app.pluginRegistry.resetAll()
-                } else if (diff.clipboardAccountChanged) {
-                    app.pluginRegistry.resetByIds(setOf("clipboard"))
-                }
-
-                UnifiedPushService.start(context, reconnect = true)
-                Toast.makeText(context, "配置已加密保存，正在重连单通道...", Toast.LENGTH_SHORT).show()
-            },
-        ) {
-            Text("保存配置并重连")
         }
     }
 }

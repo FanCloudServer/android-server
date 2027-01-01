@@ -1,0 +1,1092 @@
+package com.fancloud.androidserver.ui.screens
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.fancloud.androidserver.AndroidServerApp
+import com.fancloud.androidserver.core.config.ConfigValidator
+import com.fancloud.androidserver.core.config.ServerConfig
+import com.fancloud.androidserver.core.connection.ConnectionStatus
+import com.fancloud.androidserver.core.connection.UnifiedPushService
+import com.fancloud.androidserver.ui.components.AppTopHeader
+import com.fancloud.androidserver.ui.components.HairlineCard
+import com.fancloud.androidserver.ui.components.SectionHeaderRow
+import com.fancloud.androidserver.ui.components.SettingsNavigationRow
+import com.fancloud.androidserver.ui.components.TagPill
+import com.fancloud.androidserver.ui.components.cleanInputColors
+import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
+import com.fancloud.androidserver.ui.navigation.SettingsSubPage
+import com.fancloud.androidserver.ui.theme.AppColors
+import com.fancloud.androidserver.ui.theme.AppMonoText
+
+@Composable
+fun SettingsRouter(
+    app: AndroidServerApp,
+    subPage: SettingsSubPage,
+) {
+    when (subPage) {
+        SettingsSubPage.Root -> SettingsRootScreen(app)
+        SettingsSubPage.NtfyChannel -> NtfyChannelSettingsScreen(app)
+        SettingsSubPage.KeepalivePolicy -> KeepaliveSettingsScreen(app)
+        SettingsSubPage.ClipboardConfig -> ClipboardSettingsScreen(app)
+        SettingsSubPage.AlertsConfig -> AlertsSettingsScreen(app)
+        SettingsSubPage.PluginManager -> PluginManagerScreen(app)
+        SettingsSubPage.KeepAliveGuide -> KeepAliveGuideScreen()
+    }
+}
+
+@Composable
+private fun SettingsRootScreen(app: AndroidServerApp) {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+    val status by UnifiedPushService.status.collectAsState()
+    var showSecurityDialog by remember { mutableStateOf(false) }
+
+    val allTopics = remember(saved) { app.pluginRegistry.allSubscribedTopics(saved) }
+    val checkpointId = remember(saved, status) {
+        if (saved.isNtfyConfigured() && allTopics.isNotEmpty()) {
+            app.checkpointStore.load(saved.subscriptionScopeFingerprint(allTopics))
+        } else {
+            null
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        AppTopHeader(
+            title = "设置与诊断",
+            subtitle = "通道参数与模块化插件配置",
+            actions = {
+                Surface(
+                    shape = CircleShape,
+                    color = AppColors.SurfaceLowest,
+                    border = BorderStroke(1.dp, AppColors.Hairline),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            val conflicts = app.pluginRegistry.findTopicConflicts(saved)
+                            val res = ConfigValidator.validate(saved, conflicts)
+                            val msg = if (res.isValid) {
+                                "配置校验通过 · 通道参数完整"
+                            } else {
+                                res.errors.first()
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = AppColors.Primary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "校验配置",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AppColors.InkPrimary,
+                        )
+                    }
+                }
+            },
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            // 1. Live Connection Diagnostics Telemetry Card
+            LiveDiagnosticsCard(
+                config = saved,
+                status = status,
+                topics = allTopics,
+                checkpointId = checkpointId,
+                onReconnect = {
+                    if (!saved.isNtfyConfigured()) {
+                        navigator.openSettings(SettingsSubPage.NtfyChannel)
+                    } else {
+                        UnifiedPushService.start(context, reconnect = true)
+                        Toast.makeText(context, "已触发 WSS 单通道重连", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+
+            // 2. Section 1: 核心连接通道
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeaderRow(title = "核心连接通道")
+                HairlineCard(modifier = Modifier.fillMaxWidth()) {
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.Link,
+                        iconTint = AppColors.Primary,
+                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
+                        title = "ntfy 服务器与鉴权",
+                        subtitle = if (saved.isNtfyConfigured()) {
+                            "${saved.normalizedNtfyUrl()} · ${saved.ntfyAuthModeLabel()}"
+                        } else {
+                            "未配置 · 点击设置服务器与账号/Token"
+                        },
+                        monoSubtitle = true,
+                        onClick = { navigator.openSettings(SettingsSubPage.NtfyChannel) },
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.MonitorHeart,
+                        iconTint = AppColors.Primary,
+                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
+                        title = "心跳间隔与断线重连",
+                        subtitle = "${saved.keepaliveSec}s 心跳 · 2s~60s 指数退避",
+                        monoSubtitle = true,
+                        onClick = { navigator.openSettings(SettingsSubPage.KeepalivePolicy) },
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.PowerSettingsNew,
+                        iconTint = AppColors.Primary,
+                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
+                        title = "开机自动拉起后台连接",
+                        subtitle = "系统重启后自动恢复前台单通道",
+                        trailing = {
+                            Switch(
+                                checked = saved.autoStartOnBoot,
+                                onCheckedChange = { enabled ->
+                                    app.configStore.save(saved.copy(autoStartOnBoot = enabled))
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = AppColors.Primary,
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+
+            // 3. Section 2: 服务插件配置
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeaderRow(
+                    title = "服务插件配置",
+                    trailing = {
+                        TagPill(
+                            text = "可扩展",
+                            containerColor = AppColors.SurfaceLow,
+                            contentColor = AppColors.InkMuted,
+                        )
+                    },
+                )
+                HairlineCard(modifier = Modifier.fillMaxWidth()) {
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.ContentPaste,
+                        iconTint = AppColors.Primary,
+                        iconBg = AppColors.PrimaryTint,
+                        title = "剪贴板同步 (SyncClipboard)",
+                        subtitle = if (saved.isSyncClipboardConfigured()) {
+                            "协议 3.3.6 · Topic: ${saved.clipTopic}"
+                        } else {
+                            "未配置 · 点击填入地址与账号密码"
+                        },
+                        monoSubtitle = true,
+                        onClick = { navigator.openSettings(SettingsSubPage.ClipboardConfig) },
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                    val alertCount = saved.parsedAlertTopics().size
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.NotificationsActive,
+                        iconTint = AppColors.InkPrimary,
+                        iconBg = AppColors.SurfaceContainer,
+                        title = "告警通知 (ntfy Alerts)",
+                        subtitle = if (alertCount > 0) {
+                            "订阅 $alertCount 个 Topics · ${saved.parsedAlertTopics().joinToString(", ")}"
+                        } else {
+                            "尚未订阅告警 Topic · 点击添加"
+                        },
+                        monoSubtitle = true,
+                        onClick = { navigator.openSettings(SettingsSubPage.AlertsConfig) },
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.Extension,
+                        iconTint = AppColors.InkSecondary,
+                        iconBg = AppColors.SurfaceLow,
+                        title = "插件管理与扩展概览",
+                        subtitle = "已注册 ${app.pluginRegistry.plugins.size} 个模块 · 查看订阅与扩展方式",
+                        onClick = { navigator.openSettings(SettingsSubPage.PluginManager) },
+                    )
+                }
+            }
+
+            // 4. Section 3: 安全隐私与系统保活
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeaderRow(title = "安全隐私与系统保活")
+                HairlineCard(modifier = Modifier.fillMaxWidth()) {
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.VerifiedUser,
+                        iconTint = AppColors.OnSecondaryContainer,
+                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.7f),
+                        title = "凭据加密与隐私防泄漏",
+                        subtitle = "Keystore AES-256-GCM · 已禁用系统云备份",
+                        trailing = {
+                            TagPill(
+                                text = "已保护",
+                                containerColor = AppColors.SecondaryContainer.copy(alpha = 0.75f),
+                                contentColor = AppColors.OnSecondaryContainer,
+                            )
+                        },
+                        onClick = { showSecurityDialog = true },
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                    SettingsNavigationRow(
+                        icon = Icons.Rounded.Bolt,
+                        iconTint = AppColors.OnTertiaryContainer,
+                        iconBg = AppColors.TertiaryContainer,
+                        title = "后台保活与快捷磁贴向导",
+                        subtitle = "电池无限制 · 自启动 · 下拉「传剪贴板」",
+                        onClick = { navigator.openSettings(SettingsSubPage.KeepAliveGuide) },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+
+    if (showSecurityDialog) {
+        AlertDialog(
+            onDismissRequest = { showSecurityDialog = false },
+            containerColor = AppColors.SurfaceLowest,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = AppColors.Primary,
+                )
+            },
+            title = { Text("安全与隐私保护状态") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("• 凭据存储：ntfy 密码、Token 与 SyncClipboard 密码均通过 Android Keystore AES-256-GCM 加密落盘。", style = MaterialTheme.typography.bodySmall)
+                    Text("• 备份隔离：已禁用系统云备份与设备迁移（allowBackup=false）。", style = MaterialTheme.typography.bodySmall)
+                    Text("• 组件隔离：内部剪贴板代理 Activity 严格私有（exported=false），系统分享入口独立隔离且不读取剪贴板。", style = MaterialTheme.typography.bodySmall)
+                    Text("• 隐私信号：剪贴板明文默认不经过 ntfy 缓存，也不在锁屏通知栏展示，拉取时校验 SHA-256 防误复制。", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSecurityDialog = false }) {
+                    Text("了解", color = AppColors.Primary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun LiveDiagnosticsCard(
+    config: ServerConfig,
+    status: ConnectionStatus,
+    topics: Set<String>,
+    checkpointId: String?,
+    onReconnect: () -> Unit,
+) {
+    val dotColor = when {
+        !config.isNtfyConfigured() -> AppColors.InkMuted
+        status.connected -> AppColors.EmeraldDot
+        else -> AppColors.AmberDot
+    }
+    val titleText = when {
+        !config.isNtfyConfigured() -> "尚未配置单通道"
+        status.connected -> "单通道运行正常"
+        else -> status.detail
+    }
+
+    HairlineCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 20.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AppColors.InkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = AppColors.SecondaryContainer.copy(alpha = 0.75f),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onReconnect),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = AppColors.OnSecondaryContainer,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "立即重连",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AppColors.OnSecondaryContainer,
+                        )
+                    }
+                }
+            }
+
+            // Inner telemetry panel
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(AppColors.SurfaceLow)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("连接通道", style = MaterialTheme.typography.labelMedium, color = AppColors.InkMuted)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = if (topics.isEmpty()) {
+                            "无订阅 Topic"
+                        } else {
+                            "WSS 单通道 · ${topics.joinToString(", ")}"
+                        },
+                        style = AppMonoText.Code,
+                        color = AppColors.InkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.Hairline)
+
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("鉴权模式", style = MaterialTheme.typography.labelMedium, color = AppColors.InkMuted)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = config.ntfyAuthModeLabel(),
+                            style = AppMonoText.Code,
+                            color = AppColors.InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .width(1.dp)
+                            .height(34.dp)
+                            .background(AppColors.Hairline),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("本次重连", style = MaterialTheme.typography.labelMedium, color = AppColors.InkMuted)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "${status.reconnectCount} 次",
+                            style = AppMonoText.Code,
+                            color = AppColors.InkPrimary,
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.Hairline)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("离线断点", style = MaterialTheme.typography.labelMedium, color = AppColors.InkMuted)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = checkpointId?.let { "since=$it (已持久化)" } ?: "暂无断点",
+                        style = AppMonoText.Code,
+                        color = if (checkpointId != null) AppColors.Primary else AppColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NtfyChannelSettingsScreen(app: AndroidServerApp) {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+
+    var ntfyUrl by remember(saved) { mutableStateOf(saved.ntfyUrl) }
+    var ntfyUser by remember(saved) { mutableStateOf(saved.ntfyUser) }
+    var ntfyPass by remember(saved) { mutableStateOf(saved.ntfyPass) }
+    var ntfyToken by remember(saved) { mutableStateOf(saved.ntfyToken) }
+    var showPass by remember { mutableStateOf(false) }
+    var showToken by remember { mutableStateOf(false) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val previewWs = remember(ntfyUrl) {
+        saved.copy(ntfyUrl = ntfyUrl).resolvedNtfyWsUrl()
+    }
+
+    SettingsSubPageContainer(
+        title = "ntfy 服务器与鉴权",
+        subtitle = "支持 https:// 自动转 wss:// 与双鉴权",
+        onBack = navigator::navigateBack,
+    ) {
+        ValidationErrorsBanner(errors)
+
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = ntfyUrl,
+                    onValueChange = { ntfyUrl = it },
+                    label = { Text("ntfy 服务器地址") },
+                    placeholder = { Text("https://ntfy.example.com") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (previewWs.isNotBlank()) {
+                    Text(
+                        text = "实际长连接：$previewWs",
+                        style = AppMonoText.Caption,
+                        color = AppColors.Primary,
+                    )
+                }
+                OutlinedTextField(
+                    value = ntfyUser,
+                    onValueChange = { ntfyUser = it },
+                    label = { Text("用户名（账号密码模式，选填）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = ntfyPass,
+                    onValueChange = { ntfyPass = it },
+                    label = { Text("密码（账号密码模式，选填）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPass = !showPass }) {
+                            Icon(
+                                imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "显示或隐藏密码",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = ntfyToken,
+                    onValueChange = { ntfyToken = it },
+                    label = { Text("Access Token（选填，填写后优先于账号密码）") },
+                    placeholder = { Text("tk_...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showToken = !showToken }) {
+                            Icon(
+                                imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "显示或隐藏 Token",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        PrimarySaveButton(label = "保存并重连单通道") {
+            val candidate = saved.copy(
+                ntfyUrl = ntfyUrl,
+                ntfyUser = ntfyUser,
+                ntfyPass = ntfyPass,
+                ntfyToken = ntfyToken,
+            )
+            val result = ConfigValidator.validate(candidate, app.pluginRegistry.findTopicConflicts(candidate))
+            if (!result.isValid) {
+                errors = result.errors
+                return@PrimarySaveButton
+            }
+            errors = emptyList()
+            applyConfigSave(context, app, candidate, toastMessage = "ntfy 配置已加密保存并重连")
+            navigator.navigateBack()
+        }
+    }
+}
+
+@Composable
+private fun KeepaliveSettingsScreen(app: AndroidServerApp) {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+
+    var keepaliveText by remember(saved) { mutableStateOf(saved.keepaliveSec.toString()) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+    val presets = listOf(45L, 60L, 75L, 90L, 120L)
+
+    SettingsSubPageContainer(
+        title = "心跳间隔与断线重连",
+        subtitle = "平衡移动网络 NAT 保活与待机功耗",
+        onBack = navigator::navigateBack,
+    ) {
+        ValidationErrorsBanner(errors)
+
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("快捷推荐预设", style = MaterialTheme.typography.titleSmall, color = AppColors.InkPrimary)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(presets) { sec ->
+                        val active = keepaliveText == sec.toString()
+                        Surface(
+                            shape = CircleShape,
+                            color = if (active) AppColors.Primary else AppColors.SurfaceLow,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { keepaliveText = sec.toString() },
+                        ) {
+                            Text(
+                                text = if (sec == 75L) "${sec}s (推荐)" else "${sec}s",
+                                style = AppMonoText.Caption,
+                                color = if (active) Color.White else AppColors.InkPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = keepaliveText,
+                    onValueChange = { keepaliveText = it.filter(Char::isDigit) },
+                    label = { Text("自定义心跳间隔（30~180 秒）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text(
+                    text = "断线策略：网络中断时立即暂停重连避免空耗电量，网络恢复后立即握手；异常断开按 2s → 4s → … → 60s 指数退避。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkMuted,
+                )
+            }
+        }
+
+        PrimarySaveButton(label = "保存心跳策略") {
+            val sec = keepaliveText.toLongOrNull() ?: -1L
+            if (sec !in 30L..180L) {
+                errors = listOf("心跳间隔必须在 30 到 180 秒之间")
+                return@PrimarySaveButton
+            }
+            errors = emptyList()
+            applyConfigSave(context, app, saved.copy(keepaliveSec = sec), toastMessage = "心跳策略已更新为 ${sec}s")
+            navigator.navigateBack()
+        }
+    }
+}
+
+@Composable
+private fun ClipboardSettingsScreen(app: AndroidServerApp) {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+
+    var scUrl by remember(saved) { mutableStateOf(saved.syncClipboardUrl) }
+    var scUser by remember(saved) { mutableStateOf(saved.syncClipboardUser) }
+    var scPass by remember(saved) { mutableStateOf(saved.syncClipboardPass) }
+    var clipTopic by remember(saved) { mutableStateOf(saved.clipTopic) }
+    var showPass by remember { mutableStateOf(false) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    SettingsSubPageContainer(
+        title = "剪贴板同步配置",
+        subtitle = "SyncClipboard 3.3.6 直连与隐私信号 Topic",
+        onBack = navigator::navigateBack,
+    ) {
+        ValidationErrorsBanner(errors)
+
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = scUrl,
+                    onValueChange = { scUrl = it },
+                    label = { Text("SyncClipboard 服务器地址") },
+                    placeholder = { Text("https://clip.example.com") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = scUser,
+                    onValueChange = { scUser = it },
+                    label = { Text("用户名") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = scPass,
+                    onValueChange = { scPass = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPass = !showPass }) {
+                            Icon(
+                                imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "显示或隐藏密码",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = clipTopic,
+                    onValueChange = { clipTopic = it },
+                    label = { Text("剪贴板专属 ntfy Topic（不可与告警重名）") },
+                    placeholder = { Text("sys-clip") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "兼容 SyncClipboard 3.3.6 与旧版字段；长文本通过认证接口按需下载（最大 20 MiB）并校验 SHA-256。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkMuted,
+                )
+            }
+        }
+
+        PrimarySaveButton(label = "保存剪贴板配置") {
+            val candidate = saved.copy(
+                syncClipboardUrl = scUrl,
+                syncClipboardUser = scUser,
+                syncClipboardPass = scPass,
+                clipTopic = clipTopic,
+            )
+            val result = ConfigValidator.validateSyncClipboardSection(
+                candidate,
+                app.pluginRegistry.findTopicConflicts(candidate),
+            )
+            if (!result.isValid) {
+                errors = result.errors
+                return@PrimarySaveButton
+            }
+            errors = emptyList()
+            applyConfigSave(context, app, candidate, toastMessage = "SyncClipboard 配置已加密保存")
+            navigator.navigateBack()
+        }
+    }
+}
+
+@Composable
+private fun AlertsSettingsScreen(app: AndroidServerApp) {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+
+    var alertTopicsCsv by remember(saved) { mutableStateOf(saved.alertTopicsCsv) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val parsedPreview = remember(alertTopicsCsv) {
+        alertTopicsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    SettingsSubPageContainer(
+        title = "告警通知 Topics",
+        subtitle = "与剪贴板共享同一条 WebSocket 长连接",
+        onBack = navigator::navigateBack,
+    ) {
+        ValidationErrorsBanner(errors)
+
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = alertTopicsCsv,
+                    onValueChange = { alertTopicsCsv = it },
+                    label = { Text("订阅 Topics（英文逗号分隔）") },
+                    placeholder = { Text("alerts,ops,home-nas") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cleanInputColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (parsedPreview.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(parsedPreview) { topic ->
+                            TagPill(
+                                text = topic,
+                                containerColor = AppColors.PrimaryTint,
+                                contentColor = AppColors.Primary,
+                                mono = true,
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Topic 仅允许字母、数字、下划线（_）和连字符（-），且不能与剪贴板专属 Topic「${saved.clipTopic}」冲突。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkMuted,
+                )
+            }
+        }
+
+        PrimarySaveButton(label = "保存订阅并重连") {
+            val candidate = saved.copy(alertTopicsCsv = alertTopicsCsv)
+            val result = ConfigValidator.validateAlertsSection(
+                candidate,
+                app.pluginRegistry.findTopicConflicts(candidate),
+            )
+            if (!result.isValid) {
+                errors = result.errors
+                return@PrimarySaveButton
+            }
+            errors = emptyList()
+            applyConfigSave(context, app, candidate, toastMessage = "告警 Topics 已保存并生效")
+            navigator.navigateBack()
+        }
+    }
+}
+
+@Composable
+private fun PluginManagerScreen(app: AndroidServerApp) {
+    val navigator = LocalShellNavigator.current
+    val saved by app.configStore.config.collectAsState()
+    val plugins = app.pluginRegistry.plugins
+
+    SettingsSubPageContainer(
+        title = "插件管理与扩展概览",
+        subtitle = "基于 BackgroundPlugin 契约的热插拔架构",
+        onBack = navigator::navigateBack,
+    ) {
+        SectionHeaderRow(title = "已注册模块 (${plugins.size})")
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            plugins.forEachIndexed { index, plugin ->
+                val topics = plugin.subscribedTopics(saved)
+                SettingsNavigationRow(
+                    icon = plugin.icon,
+                    iconTint = AppColors.Primary,
+                    iconBg = AppColors.PrimaryTint,
+                    title = plugin.displayName,
+                    subtitle = "id=${plugin.id} · Topics: ${topics.joinToString(", ").ifBlank { "无" }}",
+                    monoSubtitle = true,
+                    trailing = {
+                        TagPill(
+                            text = if (plugin.pinnedToBottomBar) "底部固定" else "总览入口",
+                            containerColor = if (plugin.pinnedToBottomBar) {
+                                AppColors.SecondaryContainer.copy(alpha = 0.7f)
+                            } else {
+                                AppColors.SurfaceLow
+                            },
+                            contentColor = if (plugin.pinnedToBottomBar) {
+                                AppColors.OnSecondaryContainer
+                            } else {
+                                AppColors.InkMuted
+                            },
+                        )
+                    },
+                    onClick = { navigator.openPlugin(plugin.id) },
+                )
+                if (index < plugins.lastIndex) {
+                    HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                }
+            }
+        }
+
+        SectionHeaderRow(title = "后续扩展新服务（3 步接入）")
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "1. 复制 plugins/_example/TemplatePlugin.kt 实现 BackgroundPlugin，声明 subscribedTopics、onMessage 与 observeDashboardState。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkSecondary,
+                )
+                Text(
+                    "2. 在 AndroidServerApp.kt 的 PluginRegistry 中追加 1 行实例，新服务将自动合并进单条 WebSocket 并出现在「总览」Bento 网格，无需改动底部 4 Tab 导航。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkSecondary,
+                )
+                Text(
+                    "3. 如需接入外部服务端，复制 server/bridges/_template/ 编写轻量桥接器推送信号至对应 Topic 即可。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkSecondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeepAliveGuideScreen() {
+    val context = LocalContext.current
+    val navigator = LocalShellNavigator.current
+
+    SettingsSubPageContainer(
+        title = "后台保活与快捷磁贴向导",
+        subtitle = "确保国内 ROM 下单通道稳定不掉线",
+        onBack = navigator::navigateBack,
+    ) {
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                GuideStepRow("1", "电池策略设为「无限制」", "防止系统 Doze 冻结单条 WebSocket 心跳。")
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                GuideStepRow("2", "开启「允许自启动」与多任务加锁", "确保重启或一键清理后台后通道自动恢复。")
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                GuideStepRow("3", "下拉控制中心添加「传剪贴板」磁贴", "任意界面一键上传本机剪贴板到 SyncClipboard。")
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+                GuideStepRow("4", "代理软件为自建 ntfy 域名配置规则", "若走直连加 DIRECT；若走代理务必使用固定节点组而非 url-test。")
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Button(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AppColors.Primary),
+                onClick = {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    )
+                    runCatching { context.startActivity(intent) }
+                        .onFailure { Toast.makeText(context, "无法打开应用详情页", Toast.LENGTH_SHORT).show() }
+                },
+            ) {
+                Text("应用详情与权限")
+            }
+
+            OutlinedButton(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, AppColors.Hairline),
+                onClick = {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    runCatching { context.startActivity(intent) }
+                        .onFailure { Toast.makeText(context, "请在系统设置中手动关闭电池优化", Toast.LENGTH_SHORT).show() }
+                },
+            ) {
+                Text("电池优化设置", color = AppColors.InkPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideStepRow(step: String, title: String, desc: String) {
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(AppColors.PrimaryTint),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = step, style = AppMonoText.Caption, color = AppColors.Primary)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall, color = AppColors.InkPrimary)
+            Text(text = desc, style = MaterialTheme.typography.bodySmall, color = AppColors.InkMuted)
+        }
+    }
+}
+
+@Composable
+private fun SettingsSubPageContainer(
+    title: String,
+    subtitle: String,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        AppTopHeader(
+            title = title,
+            subtitle = subtitle,
+            onBack = onBack,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun ValidationErrorsBanner(errors: List<String>) {
+    if (errors.isEmpty()) return
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = AppColors.ErrorContainer,
+        border = BorderStroke(1.dp, AppColors.ErrorDot.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "配置校验未通过",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = AppColors.OnErrorContainer,
+            )
+            errors.forEach { err ->
+                Text(
+                    text = "• $err",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.OnErrorContainer,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrimarySaveButton(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp),
+        shape = RoundedCornerShape(12.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = AppColors.Primary,
+            contentColor = Color.White,
+        ),
+    ) {
+        Text(text = label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+private fun applyConfigSave(
+    context: Context,
+    app: AndroidServerApp,
+    candidate: ServerConfig,
+    toastMessage: String,
+) {
+    val diff = app.configStore.save(candidate)
+    if (diff.ntfyAccountChanged) {
+        app.checkpointStore.clear()
+        app.pluginRegistry.resetAll()
+    } else if (diff.clipboardAccountChanged) {
+        app.pluginRegistry.resetByIds(setOf("clipboard"))
+    }
+
+    val saved = app.configStore.current
+    if (saved.isNtfyConfigured() && app.pluginRegistry.allSubscribedTopics(saved).isNotEmpty()) {
+        UnifiedPushService.start(context, reconnect = true)
+    }
+    Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+}
