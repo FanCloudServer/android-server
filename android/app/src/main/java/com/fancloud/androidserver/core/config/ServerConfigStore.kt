@@ -27,6 +27,7 @@ data class ServerConfig(
     val autoWriteClipboard: Boolean = false,
     val autoWriteMaxKb: Int = DEFAULT_AUTO_WRITE_MAX_KB,
     val maskClipboardPreview: Boolean = true,
+    val captureLocalOnForeground: Boolean = true,
 ) {
     fun parsedAlertTopics(): Set<String> =
         alertTopicsCsv.split(",")
@@ -140,6 +141,7 @@ class ServerConfigStore(
                 ServerConfig.DEFAULT_AUTO_WRITE_MAX_KB,
             ).coerceIn(ServerConfig.MIN_AUTO_WRITE_KB, ServerConfig.MAX_AUTO_WRITE_KB),
             maskClipboardPreview = prefs.getBoolean("clip_mask_preview", true),
+            captureLocalOnForeground = prefs.getBoolean("clip_capture_local", true),
         )
 
         // Immediately migrate any legacy plaintext credentials to Keystore-encrypted storage
@@ -189,6 +191,7 @@ class ServerConfigStore(
             .putBoolean("clip_auto_write", cleaned.autoWriteClipboard)
             .putInt("clip_auto_write_max_kb", cleaned.autoWriteMaxKb)
             .putBoolean("clip_mask_preview", cleaned.maskClipboardPreview)
+            .putBoolean("clip_capture_local", cleaned.captureLocalOnForeground)
             .apply()
         _config.value = cleaned
 

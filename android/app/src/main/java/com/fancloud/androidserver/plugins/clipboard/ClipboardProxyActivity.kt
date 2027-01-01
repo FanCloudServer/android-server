@@ -59,7 +59,7 @@ class ClipboardProxyActivity : Activity() {
             ACTION_PULL_AND_COPY -> {
                 val appCtx = applicationContext
                 AppRuntime.appScope.launch {
-                    val res = SyncClipboardClient.fetchLatest(cfg)
+                    val res = app.clipboardPlugin.pullLatestAndRecord()
                     withContext(Dispatchers.Main) {
                         res.onSuccess { p ->
                             if (p.type == "Text" && p.clipboard.isNotEmpty()) {
@@ -103,7 +103,7 @@ class ClipboardProxyActivity : Activity() {
         val app = application as AndroidServerApp
         val appCtx = applicationContext
         AppRuntime.appScope.launch {
-            val res = SyncClipboardClient.uploadText(app.configStore.current, text)
+            val res = app.clipboardPlugin.uploadTextAndRecord(text)
             withContext(Dispatchers.Main) {
                 val msg = if (res.isSuccess) "剪贴板已同步到电脑" else "同步失败: ${res.exceptionOrNull()?.message}"
                 Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()

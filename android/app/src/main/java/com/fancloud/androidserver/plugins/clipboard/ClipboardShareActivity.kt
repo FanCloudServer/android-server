@@ -26,7 +26,7 @@ class ClipboardShareActivity : Activity() {
                 val app = application as AndroidServerApp
                 val appCtx = applicationContext
                 AppRuntime.appScope.launch {
-                    val res = SyncClipboardClient.uploadText(app.configStore.current, sharedText)
+                    val res = app.clipboardPlugin.uploadTextAndRecord(sharedText)
                     withContext(Dispatchers.Main) {
                         val msg = if (res.isSuccess) {
                             "分享文本已同步到电脑"

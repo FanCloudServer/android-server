@@ -7,6 +7,8 @@ import com.fancloud.androidserver.core.connection.SharedPrefsCheckpointStore
 import com.fancloud.androidserver.core.plugin.PluginRegistry
 import com.fancloud.androidserver.plugins.alerts.NtfyAlertsPlugin
 import com.fancloud.androidserver.plugins.clipboard.ClipboardPlugin
+import com.fancloud.androidserver.plugins.clipboard.data.ClipboardDatabase
+import com.fancloud.androidserver.plugins.clipboard.data.RoomClipboardHistoryStorage
 
 class AndroidServerApp : Application() {
 
@@ -14,6 +16,9 @@ class AndroidServerApp : Application() {
         private set
 
     lateinit var checkpointStore: CheckpointStore
+        private set
+
+    lateinit var clipboardPlugin: ClipboardPlugin
         private set
 
     lateinit var pluginRegistry: PluginRegistry
@@ -24,10 +29,16 @@ class AndroidServerApp : Application() {
         configStore = ServerConfigStore(this)
         checkpointStore = SharedPrefsCheckpointStore(this)
 
+        val clipboardDb = ClipboardDatabase.getInstance(this)
+        clipboardPlugin = ClipboardPlugin(
+            configStore = configStore,
+            storage = RoomClipboardHistoryStorage(clipboardDb.clipboardHistoryDao()),
+        )
+
         // Register all plugins here. Adding a new background module is a 1-line addition.
         pluginRegistry = PluginRegistry(
             plugins = listOf(
-                ClipboardPlugin(configStore),
+                clipboardPlugin,
                 NtfyAlertsPlugin(),
             ),
         )

@@ -34,6 +34,9 @@ import com.fancloud.androidserver.core.config.ConfigValidator
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.ConnectionStatus
 import com.fancloud.androidserver.core.connection.UnifiedPushService
+import com.fancloud.androidserver.core.runtime.AppRuntime
+import com.fancloud.androidserver.plugins.clipboard.ServerConnectionReport
+import com.fancloud.androidserver.plugins.clipboard.SyncClipboardClient
 import com.fancloud.androidserver.ui.components.AppTopHeader
 import com.fancloud.androidserver.ui.components.HairlineCard
 import com.fancloud.androidserver.ui.components.SectionHeaderRow
@@ -44,6 +47,9 @@ import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
 import com.fancloud.androidserver.ui.navigation.SettingsSubPage
 import com.fancloud.androidserver.ui.theme.AppColors
 import com.fancloud.androidserver.ui.theme.AppMonoText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsRouter(
@@ -216,10 +222,10 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                             if (saved.autoWriteClipboard) {
                                 "协议 3.3.6 · 自动写入已开 (≤${saved.autoWriteMaxKb}KB)"
                             } else {
-                                "协议 3.3.6 · 手动拉取 · Topic: ${saved.clipTopic}"
+                                "协议 3.3.6 · 云端/本地双历史 · Topic: ${saved.clipTopic}"
                             }
                         } else {
-                            "未配置 · 点击填入地址与账号密码"
+                            "未配置 · 点击填入地址并测试连接"
                         },
                         monoSubtitle = true,
                         onClick = { navigator.openSettings(SettingsSubPage.ClipboardConfig) },
@@ -301,7 +307,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("• 凭据存储：ntfy 密码、Token 与 SyncClipboard 密码均通过 Android Keystore AES-256-GCM 加密落盘。", style = MaterialTheme.typography.bodySmall)
-                    Text("• 备份隔离：已禁用系统云备份与设备迁移（allowBackup=false）。", style = MaterialTheme.typography.bodySmall)
+                    Text("• 备份隔离：已禁用系统云备份与设备迁移（allowBackup=false），Room 本地历史数据库不会自动上传云备份。", style = MaterialTheme.typography.bodySmall)
                     Text("• 组件隔离：内部剪贴板代理 Activity 严格私有（exported=false），系统分享入口独立隔离且不读取剪贴板。", style = MaterialTheme.typography.bodySmall)
                     Text("• 隐私信号与打码：剪贴板明文默认不经过 ntfy 缓存，不在锁屏通知栏展示，拉取时校验 SHA-256 并支持 Android 13+ 敏感预览打码。", style = MaterialTheme.typography.bodySmall)
                 }
@@ -679,14 +685,19 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
     var autoWrite by remember(saved) { mutableStateOf(saved.autoWriteClipboard) }
     var maxKbText by remember(saved) { mutableStateOf(saved.autoWriteMaxKb.toString()) }
     var maskPreview by remember(saved) { mutableStateOf(saved.maskClipboardPreview) }
+    var captureLocal by remember(saved) { mutableStateOf(saved.captureLocalOnForeground) }
     var showPass by remember { mutableStateOf(false) }
     var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    var testing by remember { mutableStateOf(false) }
+    var testReport by remember { mutableStateOf<ServerConnectionReport?>(null) }
+    var testError by remember { mutableStateOf<String?>(null) }
 
     val kbPresets = listOf(64, 128, 256, 512)
 
     SettingsSubPageContainer(
         title = "剪贴板同步配置",
-        subtitle = "SyncClipboard 3.3.6 直连、自动写入与隐私控制",
+        subtitle = "SyncClipboard 3.3.6 连接检测、云端历史与自动写入",
         onBack = navigator::navigateBack,
     ) {
         ValidationErrorsBanner(errors)
@@ -744,15 +755,129 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                     colors = cleanInputColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Text(
-                    text = "兼容 SyncClipboard 3.3.6 与旧版字段；长文本通过认证接口按需下载（最大 20 MiB）并校验 SHA-256。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppColors.InkMuted,
-                )
+
+                // Connection test & capability probe button
+                OutlinedButton(
+                    enabled = !testing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, AppColors.PrimaryBorder),
+                    onClick = {
+                        val candidate = saved.copy(
+                            syncClipboardUrl = scUrl,
+                            syncClipboardUser = scUser,
+                            syncClipboardPass = scPass,
+                            clipTopic = clipTopic,
+                        )
+                        val check = ConfigValidator.validateSyncClipboardSection(
+                            candidate,
+                            app.pluginRegistry.findTopicConflicts(candidate),
+                        )
+                        if (!check.isValid) {
+                            errors = check.errors
+                            return@OutlinedButton
+                        }
+                        errors = emptyList()
+                        testing = true
+                        testReport = null
+                        testError = null
+                        AppRuntime.appScope.launch {
+                            val res = SyncClipboardClient.testConnection(candidate)
+                            withContext(Dispatchers.Main) {
+                                testing = false
+                                res.onSuccess { testReport = it }
+                                    .onFailure { testError = it.message ?: "连接失败" }
+                            }
+                        }
+                    },
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = AppColors.Primary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在探测版本与能力…", color = AppColors.Primary)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = null,
+                            tint = AppColors.Primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("测试连接并探测云端历史能力", color = AppColors.Primary)
+                    }
+                }
+
+                testReport?.let { report ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = AppColors.SecondaryContainer.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "连接成功 · SyncClipboard ${report.version} (${report.latencyMs}ms)",
+                                style = AppMonoText.Caption,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AppColors.OnSecondaryContainer,
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                item {
+                                    TagPill(
+                                        text = if (report.capabilities.historySync) "云端历史 ✓" else "仅快照模式",
+                                        containerColor = AppColors.SurfaceLowest,
+                                        contentColor = AppColors.OnSecondaryContainer,
+                                    )
+                                }
+                                if (report.capabilities.historyTags) {
+                                    item {
+                                        TagPill(
+                                            text = "标签同步 ✓",
+                                            containerColor = AppColors.SurfaceLowest,
+                                            contentColor = AppColors.OnSecondaryContainer,
+                                        )
+                                    }
+                                }
+                                if (report.capabilities.historyTitle) {
+                                    item {
+                                        TagPill(
+                                            text = "历史标题 ✓",
+                                            containerColor = AppColors.SurfaceLowest,
+                                            contentColor = AppColors.OnSecondaryContainer,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                testError?.let { errMsg ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = AppColors.ErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "连接失败：$errMsg",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.OnErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
             }
         }
 
-        SectionHeaderRow(title = "自动写入与隐私保护")
+        SectionHeaderRow(title = "双向历史与自动写入")
         HairlineCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -780,6 +905,37 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                     Switch(
                         checked = autoWrite,
                         onCheckedChange = { autoWrite = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AppColors.Primary,
+                        ),
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "进入剪贴板页时自动收录本机内容",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AppColors.InkPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "检测本机剪贴板与云端是否一致，未上传项记录为「仅本地」方便一键补传",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.InkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = captureLocal,
+                        onCheckedChange = { captureLocal = it },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = AppColors.Primary,
@@ -881,6 +1037,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 autoWriteClipboard = autoWrite,
                 autoWriteMaxKb = parsedMaxKb,
                 maskClipboardPreview = maskPreview,
+                captureLocalOnForeground = captureLocal,
             )
             val result = ConfigValidator.validateSyncClipboardSection(
                 candidate,

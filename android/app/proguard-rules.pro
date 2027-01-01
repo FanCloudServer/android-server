@@ -3,6 +3,9 @@
 -dontwarn okio.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 
+# Keep Room database & entities
+-keep class com.fancloud.androidserver.plugins.clipboard.data.** { *; }
+
 # Keep Manifest-referenced entry points explicitly
 -keep public class com.fancloud.androidserver.AndroidServerApp
 -keep public class com.fancloud.androidserver.MainActivity
