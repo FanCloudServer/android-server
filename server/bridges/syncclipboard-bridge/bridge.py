@@ -16,14 +16,32 @@ log = logging.getLogger("syncclipboard-bridge")
 
 SIGNALR_RS = "\x1e"  # SignalR JSON protocol record separator
 
-SC_HTTP_URL = os.environ["SC_HTTP_URL"].rstrip("/")
-SC_WS_URL = os.environ["SC_WS_URL"].rstrip("/")
+
+def http_to_ws_url(url: str) -> str:
+    lower = url.lower()
+    if lower.startswith("https://"):
+        return "wss://" + url[8:]
+    if lower.startswith("http://"):
+        return "ws://" + url[7:]
+    return url
+
+
+SC_HTTP_URL = (os.environ.get("SC_URL") or os.environ.get("SC_HTTP_URL") or "").strip().rstrip("/")
+if not SC_HTTP_URL:
+    raise RuntimeError("Missing required env var: SC_URL (or SC_HTTP_URL)")
+
+SC_WS_URL = (os.environ.get("SC_WS_URL") or "").strip().rstrip("/")
+if not SC_WS_URL:
+    SC_WS_URL = f"{http_to_ws_url(SC_HTTP_URL)}/SyncClipboardHub"
+
 SC_USER = os.environ["SC_USER"]
 SC_PASS = os.environ["SC_PASS"]
 
-NTFY_URL = os.environ["NTFY_URL"].rstrip("/")
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "sys-clip")
-NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
+NTFY_URL = os.environ["NTFY_URL"].strip().rstrip("/")
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "sys-clip").strip()
+NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "").strip()
+NTFY_USER = os.environ.get("NTFY_USER", "").strip()
+NTFY_PASS = os.environ.get("NTFY_PASS", "")
 INLINE_TEXT_LIMIT = int(os.environ.get("INLINE_TEXT_LIMIT", "3500"))
 
 last_pushed_hash: str | None = None
@@ -34,13 +52,26 @@ def build_basic_auth(user: str, pwd: str) -> str:
     return f"Basic {token}"
 
 
+def build_ntfy_auth() -> tuple[str | None, str]:
+    """Token takes precedence over username/password; both optional for public topics."""
+    if NTFY_TOKEN:
+        return f"Bearer {NTFY_TOKEN}", "token"
+    if NTFY_USER:
+        return build_basic_auth(NTFY_USER, NTFY_PASS), "basic"
+    return None, "none"
+
+
 def compute_clip_hash(clip_type: str, clipboard: str, file_name: str) -> str:
     """Matches ClipboardLoopGuard.computeHash() on Android."""
     raw = f"{clip_type}|{clipboard}|{file_name}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-async def fetch_and_forward(client: httpx.AsyncClient, sc_auth_header: str) -> None:
+async def fetch_and_forward(
+    client: httpx.AsyncClient,
+    sc_auth_header: str,
+    ntfy_auth_header: str | None,
+) -> None:
     global last_pushed_hash
 
     resp = await client.get(
@@ -78,8 +109,8 @@ async def fetch_and_forward(client: httpx.AsyncClient, sc_auth_header: str) -> N
         "X-Priority": "2",
         "X-Tags": "clipboard",
     }
-    if NTFY_TOKEN:
-        ntfy_headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+    if ntfy_auth_header:
+        ntfy_headers["Authorization"] = ntfy_auth_header
 
     push_resp = await client.post(
         f"{NTFY_URL}/{NTFY_TOPIC}",
@@ -93,6 +124,15 @@ async def fetch_and_forward(client: httpx.AsyncClient, sc_auth_header: str) -> N
 
 async def run_bridge() -> None:
     sc_auth = build_basic_auth(SC_USER, SC_PASS)
+    ntfy_auth, ntfy_auth_mode = build_ntfy_auth()
+    log.info(
+        "Bridge started (sc=%s, ws=%s, ntfy=%s/%s, ntfy_auth=%s)",
+        SC_HTTP_URL,
+        SC_WS_URL,
+        NTFY_URL,
+        NTFY_TOPIC,
+        ntfy_auth_mode,
+    )
     backoff = 2
 
     async with httpx.AsyncClient() as http_client:
@@ -121,7 +161,7 @@ async def run_bridge() -> None:
                                 await ws.send(json.dumps({"type": 6}) + SIGNALR_RS)
                             elif msg_type == 1 and msg.get("target") == "RemoteProfileChanged":
                                 try:
-                                    await fetch_and_forward(http_client, sc_auth)
+                                    await fetch_and_forward(http_client, sc_auth, ntfy_auth)
                                 except Exception as exc:
                                     log.warning("Forward failed: %s", exc)
             except Exception as exc:

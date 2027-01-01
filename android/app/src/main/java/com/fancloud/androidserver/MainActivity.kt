@@ -116,7 +116,9 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
     val saved by configStore.config.collectAsState()
     val status by UnifiedPushService.status.collectAsState()
 
-    var ntfyWsUrl by remember(saved) { mutableStateOf(saved.ntfyWsUrl) }
+    var ntfyUrl by remember(saved) { mutableStateOf(saved.ntfyUrl) }
+    var ntfyUser by remember(saved) { mutableStateOf(saved.ntfyUser) }
+    var ntfyPass by remember(saved) { mutableStateOf(saved.ntfyPass) }
     var ntfyToken by remember(saved) { mutableStateOf(saved.ntfyToken) }
     var alertTopics by remember(saved) { mutableStateOf(saved.alertTopicsCsv) }
     var clipTopic by remember(saved) { mutableStateOf(saved.clipTopic) }
@@ -138,6 +140,8 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
                 Text("连接诊断", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(4.dp))
                 Text("状态: ${status.detail}", style = MaterialTheme.typography.bodySmall)
+                Text("鉴权模式: ${saved.ntfyAuthModeLabel()}", style = MaterialTheme.typography.bodySmall)
+                Text("长连接地址: ${saved.resolvedNtfyWsUrl()}", style = MaterialTheme.typography.bodySmall)
                 Text("已合并订阅: ${status.activeTopics.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
                 Text("本次启动重连次数: ${status.reconnectCount}", style = MaterialTheme.typography.bodySmall)
             }
@@ -145,16 +149,31 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
 
         Text("ntfy 单通道配置", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(
-            value = ntfyWsUrl,
-            onValueChange = { ntfyWsUrl = it },
-            label = { Text("ntfy WebSocket 地址 (wss://...)") },
+            value = ntfyUrl,
+            onValueChange = { ntfyUrl = it },
+            label = { Text("ntfy 服务器地址 (https://...，自动转 wss://)") },
             singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = ntfyUser,
+            onValueChange = { ntfyUser = it },
+            label = { Text("ntfy 用户名（账号密码模式，选填）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = ntfyPass,
+            onValueChange = { ntfyPass = it },
+            label = { Text("ntfy 密码（账号密码模式，选填）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = ntfyToken,
             onValueChange = { ntfyToken = it },
-            label = { Text("ntfy Token (Bearer)") },
+            label = { Text("ntfy Access Token（选填，填写后优先于账号密码）") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
@@ -219,7 +238,9 @@ private fun SettingsScreen(configStore: ServerConfigStore) {
             onClick = {
                 configStore.save(
                     ServerConfig(
-                        ntfyWsUrl = ntfyWsUrl,
+                        ntfyUrl = ntfyUrl,
+                        ntfyUser = ntfyUser,
+                        ntfyPass = ntfyPass,
                         ntfyToken = ntfyToken,
                         alertTopicsCsv = alertTopics,
                         clipTopic = clipTopic,

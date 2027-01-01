@@ -4,13 +4,16 @@ services:
     container_name: android-server-clip-bridge
     restart: unless-stopped
     environment:
-      - SC_HTTP_URL=${SC_HTTP_URL}
-      - SC_WS_URL=${SC_WS_URL}
+      - SC_URL=${SC_URL:-}
+      - SC_HTTP_URL=${SC_HTTP_URL:-}
+      - SC_WS_URL=${SC_WS_URL:-}
       - SC_USER=${SC_USER}
       - SC_PASS=${SC_PASS}
       - NTFY_URL=${NTFY_URL}
       - NTFY_TOPIC=${NTFY_CLIP_TOPIC:-sys-clip}
-      - NTFY_TOKEN=${NTFY_TOKEN}
+      - NTFY_USER=${NTFY_USER:-}
+      - NTFY_PASS=${NTFY_PASS:-}
+      - NTFY_TOKEN=${NTFY_TOKEN:-}
       - INLINE_TEXT_LIMIT=${INLINE_TEXT_LIMIT:-3500}
     networks:
       - shared-net
@@ -22,7 +25,9 @@ services:
   #   restart: unless-stopped
   #   environment:
   #     - NTFY_URL=${NTFY_URL}
-  #     - NTFY_TOKEN=${NTFY_TOKEN}
+  #     - NTFY_USER=${NTFY_USER:-}
+  #     - NTFY_PASS=${NTFY_PASS:-}
+  #     - NTFY_TOKEN=${NTFY_TOKEN:-}
   #   networks:
   #     - shared-net
 

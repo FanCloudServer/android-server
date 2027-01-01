@@ -171,15 +171,17 @@ class UnifiedPushService : Service() {
             .build()
         wsClient = client
 
+        val wsBaseUrl = config.resolvedNtfyWsUrl()
         val topicsPath = topics.joinToString(",")
         val sinceQuery = lastMessageId?.let { "?since=$it" } ?: ""
-        val url = "${config.ntfyWsUrl}/$topicsPath/ws$sinceQuery"
+        val url = "$wsBaseUrl/$topicsPath/ws$sinceQuery"
 
+        val authHeader = config.ntfyAuthHeader()
         val request = Request.Builder()
             .url(url)
             .apply {
-                if (config.ntfyToken.isNotBlank()) {
-                    header("Authorization", "Bearer ${config.ntfyToken}")
+                if (!authHeader.isNullOrBlank()) {
+                    header("Authorization", authHeader)
                 }
             }
             .build()

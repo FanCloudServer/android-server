@@ -25,7 +25,7 @@ android-server/
         ├── AndroidServerApp.kt        # 插件注册入口（新增模块仅需追加 1 行）
         ├── MainActivity.kt            # 动态渲染各插件 Tab + 连接诊断与设置页
         ├── core/
-        │   ├── config/                # 统一配置中心（StateFlow 响应式）
+        │   ├── config/                # 统一配置中心（StateFlow 响应式，支持 https 与双鉴权）
         │   ├── connection/            # 单 WebSocket 前台服务、断网感知、开机自启
         │   ├── plugin/                # BackgroundPlugin 接口与 PluginRegistry 注册中心
         │   └── runtime/               # 全局共享 OkHttpClient 与应用级协程作用域
@@ -43,16 +43,21 @@ android-server/
 git clone https://github.com/FanCloudServer/android-server.git
 cd android-server/server
 cp .env.example .env
-# 编辑 .env，填入 SyncClipboard 和 ntfy 的内网地址与凭据
+# 编辑 .env，填入 SyncClipboard 和 ntfy 的地址（支持 https:// 或内网 http://）与凭据
 docker compose up -d --build
 ```
 
-> 确保 `docker-compose.yml` 中的外部网络名与你现有的 `ntfy`、`syncclipboard-server` 容器所在网络一致。
+- **SyncClipboard 地址**：只需填 `SC_URL`（如 `https://clip.example.com` 或内网 `http://syncclipboard-server:5033`），程序会自动派生对应的 `wss://` / `ws://` SignalR 地址（也兼容手动指定 `SC_WS_URL`）。
+- **ntfy 鉴权（双模式）**：填写 `NTFY_USER` + `NTFY_PASS`（Basic Auth）或 `NTFY_TOKEN`（Bearer Token）任一种即可；同时填写时优先使用 Token。
+- 确保 `docker-compose.yml` 中的外部网络名与你现有的 `ntfy`、`syncclipboard-server` 容器所在网络一致（若均填写公网 `https://` 地址则无需共享内网）。
 
 ### 2. 安装并配置 Android 端
 
 1. 从仓库 **Actions** 页面下载自动构建的 `android-server-debug-apk`（或在本地 `android/` 目录运行 `gradle assembleDebug` 编译）。
-2. 打开 App，在 **「设置」** Tab 中填入你的 `ntfy` WSS 地址、Token、订阅的告警 Topics，以及 `SyncClipboard` 的 HTTPS 地址与账号密码。
+2. 打开 App，在 **「设置」** Tab 中按官方习惯直接填写：
+   - **ntfy 服务器地址**：直接填 `https://ntfy.你的域名`（底层自动转换为 `wss://`）。
+   - **ntfy 鉴权**：填「用户名 + 密码」或「Access Token」均可（两者都填时优先使用 Token）。
+   - **SyncClipboard 地址与账号密码**：填 `https://clip.你的域名` 与对应凭据。
 3. 点击 **「保存配置并重连」**，授予通知权限，并在手机系统设置中为本 App 开启「自启动 + 电池无限制 + 多任务锁定」。
 4. 在下拉控制中心添加 **「传剪贴板」** 快捷磁贴。
 
