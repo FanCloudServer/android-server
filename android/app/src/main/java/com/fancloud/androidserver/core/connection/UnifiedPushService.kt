@@ -18,6 +18,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.fancloud.androidserver.AndroidServerApp
 import com.fancloud.androidserver.MainActivity
+import com.fancloud.androidserver.R
 import com.fancloud.androidserver.core.runtime.AppRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,7 @@ class UnifiedPushService : Service() {
 
         private const val STATUS_CHANNEL_ID = "ch_unified_service_status"
         private const val STATUS_NOTIF_ID = 1001
+        private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
 
         private val _status = MutableStateFlow(ConnectionStatus())
         val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -218,7 +220,8 @@ class UnifiedPushService : Service() {
         val text = if (!pluginSummary.isNullOrBlank()) "$baseStatus | $pluginSummary" else baseStatus
 
         val builder = NotificationCompat.Builder(this, STATUS_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_stat_tunnel)
+            .setColor(ACCENT_COLOR_TEAL)
             .setContentTitle("Android Server 通道")
             .setContentText(text)
             .setContentIntent(openAppPi)

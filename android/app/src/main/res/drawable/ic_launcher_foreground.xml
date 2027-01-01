@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Unified single-tunnel signal arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43.75,28.75 A14.5,14.5 0,0 1,64.25 28.75"
+        android:strokeColor="#CCFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M48.34,33.34 A8,8 0,0 1,59.66 33.34"
+        android:strokeColor="#FF89F5E7"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+    <path
+        android:fillColor="#FF6CF8BB"
+        android:pathData="M54,39m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+
+    <!-- Central single-channel bus connector between modules -->
+    <path
+        android:fillColor="#9989F5E7"
+        android:pathData="M52.5,58h3v5h-3z" />
+
+    <!-- Primary Server Blade (Top) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M36,46H72A4,4 0,0 1,76 50V54A4,4 0,0 1,72 58H36A4,4 0,0 1,32 54V50A4,4 0,0 1,36 46Z" />
+    <!-- Online Emerald LED -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M39.5,52m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
+    <!-- Vent / Telemetry Bar -->
+    <path
+        android:fillColor="#4000685F"
+        android:pathData="M57.4,50.6H68.6A1.4,1.4 0,0 1,70 52A1.4,1.4 0,0 1,68.6 53.4H57.4A1.4,1.4 0,0 1,56 52A1.4,1.4 0,0 1,57.4 50.6Z" />
+
+    <!-- Modular Plugin Blade (Bottom) -->
+    <path
+        android:fillColor="#FFE6FAF7"
+        android:pathData="M36,63H72A4,4 0,0 1,76 67V71A4,4 0,0 1,72 75H36A4,4 0,0 1,32 71V67A4,4 0,0 1,36 63Z" />
+    <!-- Teal Module LED -->
+    <path
+        android:fillColor="#FF0D9488"
+        android:pathData="M39.5,69m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
+    <!-- Vent / Telemetry Bar -->
+    <path
+        android:fillColor="#4000685F"
+        android:pathData="M57.4,67.6H68.6A1.4,1.4 0,0 1,70 69A1.4,1.4 0,0 1,68.6 70.4H57.4A1.4,1.4 0,0 1,56 69A1.4,1.4 0,0 1,57.4 67.6Z" />
+</vector>

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.fancloud.androidserver.AndroidServerApp
+import com.fancloud.androidserver.R
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.NtfyMessage
 import com.fancloud.androidserver.core.connection.UnifiedPushService
@@ -72,6 +73,7 @@ class NtfyAlertsPlugin : BackgroundPlugin {
     companion object {
         private const val ALERT_CHANNEL_ID = "ch_ntfy_alerts_high"
         private const val MAX_HISTORY = 100
+        private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
     }
 
     override val id = "alerts"
@@ -167,7 +169,8 @@ class NtfyAlertsPlugin : BackgroundPlugin {
         }
 
         val notif = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_alert)
+            .setColor(ACCENT_COLOR_TEAL)
             .setContentTitle("[${record.topic}] ${record.title}")
             .setContentText(record.body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(record.body))
