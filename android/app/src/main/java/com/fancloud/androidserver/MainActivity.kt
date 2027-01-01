@@ -95,7 +95,7 @@ private fun MainShell(app: AndroidServerApp) {
     val alertsPlugin = remember(plugins) {
         plugins.filterIsInstance<NtfyAlertsPlugin>().firstOrNull()
     }
-    val unreadAlerts by (alertsPlugin?.unreadCount ?: remember { mutableStateOf(0) }).collectAsState()
+    val unreadAlerts = alertsPlugin?.unreadCount?.collectAsState()?.value ?: 0
 
     var currentRoute by remember { mutableStateOf<ShellRoute>(ShellRoute.Hub) }
 
