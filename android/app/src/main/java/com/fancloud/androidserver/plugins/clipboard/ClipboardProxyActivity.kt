@@ -59,38 +59,39 @@ class ClipboardProxyActivity : Activity() {
             ACTION_PULL_AND_COPY -> {
                 val appCtx = applicationContext
                 AppRuntime.appScope.launch {
-                    val res = app.clipboardPlugin.pullLatestAndRecord()
+                    app.clipboardPlugin.triggerPullLatestSuspend(appCtx)
                     withContext(Dispatchers.Main) {
-                        res.onSuccess { p ->
-                            if (p.type == "Text" && p.clipboard.isNotEmpty()) {
-                                appCtx.copyRemoteText(
-                                    text = p.clipboard,
-                                    success = "已拉取并复制远端最新文本",
-                                    maskPreview = cfg.maskClipboardPreview,
-                                )
-                            } else {
-                                Toast.makeText(appCtx, "远端为 [${p.type}] ${p.file}", Toast.LENGTH_SHORT).show()
-                            }
-                        }.onFailure { err ->
-                            Toast.makeText(appCtx, "拉取失败: ${err.message}", Toast.LENGTH_SHORT).show()
-                        }
                         finishSilently()
                     }
                 }
             }
 
             ACTION_UPLOAD -> {
-                val clipText = cm.primaryClip
-                    ?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)
-                    ?.coerceToText(this)
-                    ?.toString()
-                    .orEmpty()
+                val clip = cm.primaryClip
+                val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                val uri = item?.uri
+                val hasImageMime = clip?.description?.let { desc ->
+                    (0 until desc.mimeTypeCount).any { desc.getMimeType(it).startsWith("image/", ignoreCase = true) }
+                } == true
 
-                if (clipText.isBlank()) {
-                    Toast.makeText(applicationContext, "剪贴板为空或暂不支持", Toast.LENGTH_SHORT).show()
+                if (uri != null && (hasImageMime || item.text.isNullOrBlank())) {
+                    val staged = ClipboardMediaStore.stageFromUri(
+                        context = this,
+                        uri = uri,
+                        forcedType = if (hasImageMime) "Image" else null,
+                    )
+                    staged.onSuccess { media ->
+                        uploadMediaInBackground(media)
+                    }.onFailure { err ->
+                        Toast.makeText(applicationContext, "读取剪贴板媒体失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                    }
                 } else {
-                    uploadInBackground(clipText)
+                    val clipText = item?.coerceToText(this)?.toString().orEmpty()
+                    if (clipText.isBlank()) {
+                        Toast.makeText(applicationContext, "剪贴板为空或暂不支持", Toast.LENGTH_SHORT).show()
+                    } else {
+                        uploadInBackground(clipText)
+                    }
                 }
                 finishSilently()
             }
@@ -106,6 +107,22 @@ class ClipboardProxyActivity : Activity() {
             val res = app.clipboardPlugin.uploadTextAndRecord(text)
             withContext(Dispatchers.Main) {
                 val msg = if (res.isSuccess) "剪贴板已同步到电脑" else "同步失败: ${res.exceptionOrNull()?.message}"
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun uploadMediaInBackground(media: StagedLocalMedia) {
+        val app = application as AndroidServerApp
+        val appCtx = applicationContext
+        AppRuntime.appScope.launch {
+            val res = app.clipboardPlugin.uploadStagedMediaAndRecord(media)
+            withContext(Dispatchers.Main) {
+                val msg = if (res.isSuccess) {
+                    "已同步 ${media.fileName} 到电脑"
+                } else {
+                    "同步失败: ${res.exceptionOrNull()?.message}"
+                }
                 Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
             }
         }
