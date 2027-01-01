@@ -76,9 +76,9 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
     var showSecurityDialog by remember { mutableStateOf(false) }
 
     val allTopics = remember(saved) { app.pluginRegistry.allSubscribedTopics(saved) }
-    val checkpointId = remember(saved, status) {
+    val checkpointTime = remember(saved, status) {
         if (saved.isNtfyConfigured() && allTopics.isNotEmpty()) {
-            app.checkpointStore.load(saved.subscriptionScopeFingerprint(allTopics))
+            app.checkpointStore.load(saved.subscriptionScopeFingerprint(allTopics))?.since
         } else {
             null
         }
@@ -139,7 +139,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                 config = saved,
                 status = status,
                 topics = allTopics,
-                checkpointId = checkpointId,
+                checkpointTime = checkpointTime,
                 onReconnect = {
                     if (!saved.isNtfyConfigured()) {
                         navigator.openSettings(SettingsSubPage.NtfyChannel)
@@ -326,7 +326,7 @@ private fun LiveDiagnosticsCard(
     config: ServerConfig,
     status: ConnectionStatus,
     topics: Set<String>,
-    checkpointId: String?,
+    checkpointTime: Long?,
     onReconnect: () -> Unit,
 ) {
     val dotColor = when {
@@ -471,9 +471,9 @@ private fun LiveDiagnosticsCard(
                     Text("离线断点", style = MaterialTheme.typography.labelMedium, color = AppColors.InkMuted)
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        text = checkpointId?.let { "since=$it (已持久化)" } ?: "暂无断点",
+                        text = checkpointTime?.let { "since=$it (已持久化)" } ?: "暂无断点",
                         style = AppMonoText.Code,
-                        color = if (checkpointId != null) AppColors.Primary else AppColors.InkMuted,
+                        color = if (checkpointTime != null) AppColors.Primary else AppColors.InkMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

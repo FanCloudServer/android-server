@@ -13,8 +13,10 @@ data class NtfyMessage(
     val rawJson: String,
 ) {
     companion object {
-        fun parseOrNull(raw: String): NtfyMessage? {
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        fun parseOrNull(raw: String): NtfyMessage? =
+            runCatching { parseOrNull(raw, JSONObject(raw)) }.getOrNull()
+
+        fun parseOrNull(raw: String, obj: JSONObject): NtfyMessage? {
             if (obj.optString("event") != "message") return null
 
             val tagsArr = obj.optJSONArray("tags")

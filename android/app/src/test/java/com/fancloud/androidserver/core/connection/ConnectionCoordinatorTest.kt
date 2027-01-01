@@ -40,6 +40,7 @@ class ConnectionCoordinatorTest {
         topics = setOf("alerts", "sys-clip"),
         keepaliveSec = 75L,
         scopeFingerprint = scopeFp,
+        alertTopics = setOf("alerts"),
     )
 
     @Test
@@ -119,8 +120,8 @@ class ConnectionCoordinatorTest {
             ws.callbacks.onOpen()
             advanceUntilIdle()
 
-            ws.callbacks.onMessage("""{"event":"message","id":"msg-1","topic":"alerts","message":"first"}""")
-            ws.callbacks.onMessage("""{"event":"message","id":"msg-2","topic":"alerts","message":"second-fails"}""")
+            ws.callbacks.onMessage("""{"event":"message","id":"msg-1","time":1798765800,"topic":"alerts","message":"first"}""")
+            ws.callbacks.onMessage("""{"event":"message","id":"msg-2","time":1798765801,"topic":"alerts","message":"second-fails"}""")
             // Checkpoint must NOT advance before msg-1 finishes
             assertNull(checkpoints.load("scope-A"))
 
@@ -129,12 +130,15 @@ class ConnectionCoordinatorTest {
             // Strictly FIFO order even though msg-1 was slower than msg-2
             assertEquals(listOf("msg-1", "msg-2"), processedOrder)
             // msg-2 failed -> checkpoint stays at msg-1 so reconnect can replay msg-2
-            assertEquals("msg-1", checkpoints.load("scope-A"))
+            assertEquals(AlertCheckpoint(1798765800L, listOf("msg-1")), checkpoints.load("scope-A"))
+            ws.callbacks.onMessage("""{"event":"message","id":"msg-3","time":1798765802,"topic":"alerts"}""")
+            advanceUntilIdle()
+            assertEquals(1798765800L, checkpoints.load("scope-A")?.since)
 
-            // Next reconnect appends ?since=msg-1 automatically
+            // Next reconnect appends ?since=1798765800 automatically
             coordinator.reconnect()
             advanceUntilIdle()
-            assertTrue(openedSockets.last().url.endsWith("?since=msg-1"))
+            assertTrue(openedSockets.last().url.endsWith("?since=1798765800"))
         } finally {
             coordinator.shutdown()
             coordScope.cancel()
@@ -181,5 +185,61 @@ class ConnectionCoordinatorTest {
             coordinator.shutdown()
             coordScope.cancel()
         }
+    }
+
+    @Test
+    fun clipboardNeverReplacesAlertCursorAndSameSecondReplayIsDeduplicated() = runTest {
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val sockets = mutableListOf<FakeWebSocket>()
+        val handled = mutableListOf<String>()
+        val store = InMemoryCheckpointStore()
+        val plan = samplePlan().copy(topics = setOf("alerts", "custom-clipboard"))
+        val coordinator = ConnectionCoordinator(
+            scope = owner,
+            wsFactory = { url, _, _, cb -> FakeWebSocket(url, cb).also { sockets += it } },
+            checkpointStore = store,
+            planProvider = { plan },
+            messageHandler = { handled += it.id; true },
+        )
+        fun send(id: String, topic: String, time: Long) {
+            sockets.last().callbacks.onMessage(
+                """{"event":"message","id":"$id","topic":"$topic","time":$time}"""
+            )
+        }
+        try {
+            coordinator.start()
+            advanceUntilIdle()
+            sockets.last().callbacks.onMessage("""{"event":"open","time":1798765790}""")
+            advanceUntilIdle()
+            send("clip1", "custom-clipboard", 1798765799)
+            advanceUntilIdle()
+            assertEquals(AlertCheckpoint(1798765790L), store.load(plan.scopeFingerprint))
+            send("first", "alerts", 1798765800)
+            send("clip2", "custom-clipboard", 1798765900)
+            advanceUntilIdle()
+            coordinator.reconnect()
+            advanceUntilIdle()
+            assertTrue(sockets.last().url.endsWith("?since=1798765800"))
+            send("first", "alerts", 1798765800)
+            send("second", "alerts", 1798765800)
+            send("offline", "alerts", 1798765801)
+            advanceUntilIdle()
+            assertEquals(listOf("clip1", "first", "clip2", "second", "offline"), handled)
+            assertEquals(1798765801L, store.load(plan.scopeFingerprint)?.since)
+            assertNull(store.load("another-account"))
+        } finally {
+            owner.cancel()
+        }
+    }
+
+    @Test
+    fun migrationBoundsUnknownLegacyIdAndRestoresRecentIds() {
+        val now = 1798765900L
+        assertNull(AlertCheckpoint.restore(0, null, null, now))
+        assertEquals(AlertCheckpoint(now - 300), AlertCheckpoint.restore(0, null, "uncached", now))
+        assertEquals(
+            AlertCheckpoint(now, listOf("first", "second")),
+            AlertCheckpoint.restore(now, """["first","second"]""", null, now),
+        )
     }
 }

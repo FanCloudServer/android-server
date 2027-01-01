@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 
 data class ConnectionStatus(
     val connected: Boolean = false,
@@ -24,6 +25,7 @@ data class ConnectionPlan(
     val topics: Set<String>,
     val keepaliveSec: Long,
     val scopeFingerprint: String,
+    val alertTopics: Set<String> = topics,
 )
 
 interface PushWebSocket {
@@ -53,8 +55,8 @@ fun interface PushWebSocketFactory {
  * Fixes P1 #07 (reconnect race conditions) & P1 #08 (premature checkpoint advancement):
  * - All lifecycle transitions are serialized under [stateMutex] and guarded by a monotonic
  *   [activeGeneration] counter so stale callbacks from closed sockets are always ignored.
- * - Incoming messages are processed sequentially in arrival order; [checkpointStore.commit]
- *   is called ONLY AFTER [messageHandler] succeeds.
+ * - Frames are processed in arrival order. Only successfully handled alerts
+ *   advance the replay timestamp. Clipboard events are never replay cursors.
  */
 class ConnectionCoordinator(
     private val scope: CoroutineScope,
@@ -66,17 +68,19 @@ class ConnectionCoordinator(
     private val initialBackoffMs: Long = 2_000L,
     private val maxBackoffMs: Long = 60_000L,
 ) {
-    private data class QueuedMessage(
-        val scopeFingerprint: String,
-        val message: NtfyMessage,
+    private data class QueuedFrame(
+        val plan: ConnectionPlan,
+        val generation: Long,
+        val raw: String,
     )
 
     private val stateMutex = Mutex()
-    private val messageChannel = Channel<QueuedMessage>(Channel.UNLIMITED)
+    private val messageChannel = Channel<QueuedFrame>(Channel.UNLIMITED)
 
     private val _status = MutableStateFlow(ConnectionStatus())
     val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
 
+    @Volatile
     private var activeGeneration: Long = 0L
     private var activeSocket: PushWebSocket? = null
     private var activeScopeFingerprint: String? = null
@@ -90,15 +94,38 @@ class ConnectionCoordinator(
     private val activeNetworks = mutableSetOf<Long>()
 
     private val workerJob: Job = scope.launch {
-        for (item in messageChannel) {
-            val stillCurrentScope = stateMutex.withLock {
-                activeScopeFingerprint == item.scopeFingerprint
+        var failedGeneration: Long? = null
+        for ((plan, generation, raw) in messageChannel) {
+            val key = plan.scopeFingerprint
+            if (!stateMutex.withLock { activeScopeFingerprint == key }) continue
+            val frame = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+            if (frame.optString("event") == "open" && plan.alertTopics.isNotEmpty()) {
+                // Cover disconnects before the first alert, using server time rather than device time.
+                val openedAt = frame.optLong("time")
+                stateMutex.withLock {
+                    if (openedAt > 0 && activeScopeFingerprint == key && checkpointStore.load(key) == null) {
+                        checkpointStore.commit(key, AlertCheckpoint(openedAt))
+                    }
+                }
+                continue
             }
-            if (!stillCurrentScope) continue
+            val message = NtfyMessage.parseOrNull(raw, frame) ?: continue
+            val alert = message.topic in plan.alertTopics && message.id.isNotBlank()
+            val saved = if (alert) checkpointStore.load(key) else null
+            if (saved != null && message.id in saved.recentIds) continue
 
-            val ok = runCatching { messageHandler(item.message) }.getOrDefault(false)
-            if (ok && item.message.id.isNotBlank()) {
-                checkpointStore.commit(item.scopeFingerprint, item.message.id)
+            val ok = runCatching { messageHandler(message) }.getOrDefault(false)
+            if (alert) {
+                // Do not move past a failed alert until the next replay. Later successful
+                // deliveries still enter the deduplication set.
+                if (!ok) failedGeneration = generation
+                stateMutex.withLock {
+                    if (activeScopeFingerprint == key) {
+                        val cursor = saved ?: AlertCheckpoint(message.time)
+                        val next = if (ok) cursor.after(message, failedGeneration != generation) else cursor
+                        checkpointStore.commit(key, next)
+                    }
+                }
             }
             onStatusUpdated(_status.value)
         }
@@ -208,9 +235,9 @@ class ConnectionCoordinator(
         isConnecting = true
         isConnected = false
 
-        val lastId = checkpointStore.load(plan.scopeFingerprint)
+        val since = checkpointStore.load(plan.scopeFingerprint)?.since
         val topicsPath = plan.topics.sorted().joinToString(",")
-        val sinceQuery = lastId?.let { "?since=$it" } ?: ""
+        val sinceQuery = since?.let { "?since=$it" } ?: ""
         val url = "${plan.wsBaseUrl}/$topicsPath/ws$sinceQuery"
 
         updateStatusLocked(
@@ -241,13 +268,9 @@ class ConnectionCoordinator(
             }
 
             override fun onMessage(text: String) {
-                val parsed = NtfyMessage.parseOrNull(text) ?: return
-                scope.launch {
-                    val isCurrent = stateMutex.withLock { gen == activeGeneration }
-                    if (isCurrent) {
-                        messageChannel.trySend(QueuedMessage(plan.scopeFingerprint, parsed))
-                    }
-                }
+                // OkHttp delivers frames serially. Launching a coroutine per frame can reorder them.
+                if (gen != activeGeneration) return
+                messageChannel.trySend(QueuedFrame(plan, gen, text))
             }
 
             override fun onClosed(code: Int, reason: String) {

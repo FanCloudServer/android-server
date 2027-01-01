@@ -103,6 +103,7 @@ class UnifiedPushService : Service() {
                         topics = topics,
                         keepaliveSec = cfg.keepaliveSec,
                         scopeFingerprint = cfg.subscriptionScopeFingerprint(topics),
+                        alertTopics = cfg.parsedAlertTopics() - cfg.clipTopic.trim(),
                     )
                 }
             },

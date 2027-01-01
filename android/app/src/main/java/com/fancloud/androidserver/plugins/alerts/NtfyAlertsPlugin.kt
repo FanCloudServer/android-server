@@ -112,8 +112,8 @@ class NtfyAlertsPlugin : BackgroundPlugin {
         }
         if (added) {
             _unreadCount.update { it + 1 }
+            postNotification(context, record)
         }
-        postNotification(context, record)
         return true
     }
 
@@ -173,6 +173,9 @@ class NtfyAlertsPlugin : BackgroundPlugin {
             .setColor(ACCENT_COLOR_TEAL)
             .setContentTitle("[${record.topic}] ${record.title}")
             .setContentText(record.body)
+            .setWhen(record.receivedAtMs)
+            .setShowWhen(true)
+            .setOnlyAlertOnce(true)
             .setStyle(NotificationCompat.BigTextStyle().bigText(record.body))
             .setAutoCancel(true)
             .build()
