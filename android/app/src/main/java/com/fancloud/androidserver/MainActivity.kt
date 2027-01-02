@@ -171,7 +171,6 @@ private fun MainShell(app: AndroidServerApp) {
                         } else if (target.pinnedToBottomBar) {
                             target.Content()
                         } else {
-                            // Future unpinned plugins automatically get a full-screen detail shell with Back button
                             Column(modifier = Modifier.fillMaxSize()) {
                                 AppTopHeader(
                                     title = target.displayName,
@@ -242,7 +241,7 @@ private fun FixedFourTabBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -253,21 +252,21 @@ private fun FixedFourTabBottomBar(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(
-                                if (selected) AppColors.SecondaryContainer else Color.Transparent,
+                                if (selected) AppColors.PrimaryTint else Color.Transparent,
                             )
                             .clickable(
                                 interactionSource = interaction,
                                 indication = null,
                                 onClick = { onSelect(tab.route) },
                             )
-                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                            .padding(horizontal = 20.dp, vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box {
                             Icon(
                                 imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                                 contentDescription = tab.label,
-                                tint = if (selected) AppColors.OnSecondaryContainer else AppColors.InkMuted,
+                                tint = if (selected) AppColors.Primary else AppColors.InkMuted,
                                 modifier = Modifier.size(22.dp),
                             )
                             if (tab.showBadgeDot && !selected) {
@@ -276,7 +275,7 @@ private fun FixedFourTabBottomBar(
                                         .align(Alignment.TopEnd)
                                         .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(AppColors.Primary),
+                                        .background(AppColors.ErrorDot),
                                 )
                             }
                         }
@@ -285,7 +284,7 @@ private fun FixedFourTabBottomBar(
                             text = tab.label,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) AppColors.OnSecondaryContainer else AppColors.InkMuted,
+                            color = if (selected) AppColors.Primary else AppColors.InkMuted,
                         )
                     }
                 }

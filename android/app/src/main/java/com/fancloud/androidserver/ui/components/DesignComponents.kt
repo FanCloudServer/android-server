@@ -54,7 +54,7 @@ fun HairlineCard(
 }
 
 /**
- * Sticky flat top header bar matching Stitch's crisp white bar + subtle hairline divider.
+ * Top header bar supporting both airy borderless top-level headers and crisp sub-page bars.
  */
 @Composable
 fun AppTopHeader(
@@ -63,10 +63,12 @@ fun AppTopHeader(
     leadingIcon: ImageVector? = null,
     onBack: (() -> Unit)? = null,
     titleBadge: (@Composable () -> Unit)? = null,
+    containerColor: Color = AppColors.SurfaceLowest,
+    showDivider: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Surface(
-        color = AppColors.SurfaceLowest,
+        color = containerColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
@@ -144,7 +146,9 @@ fun AppTopHeader(
                     content = actions,
                 )
             }
-            HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+            if (showDivider) {
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+            }
         }
     }
 }
