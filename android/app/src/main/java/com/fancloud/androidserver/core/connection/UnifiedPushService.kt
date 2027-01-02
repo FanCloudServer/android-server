@@ -50,9 +50,8 @@ class UnifiedPushService : Service() {
         private const val STATUS_CHANNEL_ID = "ch_unified_service_status"
         private const val STATUS_NOTIF_ID = 1001
         private const val WATCHDOG_REQ_CODE = 1002
-        private const val WATCHDOG_INTERVAL_MS = 5 * 60_000L
         private const val LINK_CHANGE_DEBOUNCE_MS = 5_000L
-        private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
+        private const val ACCENT_COLOR_PRIMARY = 0xFF2563EB.toInt()
 
         private val _status = MutableStateFlow(ConnectionStatus())
         val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -204,7 +203,13 @@ class UnifiedPushService : Service() {
     }
 
     private fun scheduleNextWatchdog() {
-        val triggerAt = SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS
+        val app = application as AndroidServerApp
+        val intervalMin = app.configStore.current.watchdogIntervalMin
+        if (intervalMin <= 0) {
+            cancelWatchdog()
+            return
+        }
+        val triggerAt = SystemClock.elapsedRealtime() + intervalMin * 60_000L
         runCatching {
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -322,7 +327,7 @@ class UnifiedPushService : Service() {
 
         val builder = NotificationCompat.Builder(this, STATUS_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tunnel)
-            .setColor(ACCENT_COLOR_TEAL)
+            .setColor(ACCENT_COLOR_PRIMARY)
             .setContentTitle("Android Server 通道")
             .setContentText(text)
             .setContentIntent(openAppPi)
