@@ -1,46 +1,21 @@
 package com.fancloud.androidserver.plugins.clipboard
 
 import android.app.PendingIntent
-import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.PersistableBundle
+import android.net.Uri
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentPaste
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.core.app.NotificationCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.config.ServerConfigStore
 import com.fancloud.androidserver.core.connection.NtfyMessage
-import com.fancloud.androidserver.core.connection.UnifiedPushService
 import com.fancloud.androidserver.core.plugin.BackgroundPlugin
 import com.fancloud.androidserver.core.plugin.PluginDashboardState
 import com.fancloud.androidserver.core.plugin.PluginTone
@@ -53,18 +28,8 @@ import com.fancloud.androidserver.plugins.clipboard.data.ClipboardSyncState
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardSyncStatus
 import com.fancloud.androidserver.plugins.clipboard.data.InMemoryClipboardHistoryStorage
 import com.fancloud.androidserver.plugins.clipboard.data.SyncOpPhase
-import com.fancloud.androidserver.ui.components.AppTopHeader
-import com.fancloud.androidserver.ui.components.HairlineCard
-import com.fancloud.androidserver.ui.components.StatusPill
-import com.fancloud.androidserver.ui.components.TagPill
-import com.fancloud.androidserver.ui.components.cleanInputColors
 import com.fancloud.androidserver.ui.components.formatByteSize
-import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
-import com.fancloud.androidserver.ui.navigation.SettingsSubPage
-import com.fancloud.androidserver.ui.theme.AppColors
-import com.fancloud.androidserver.ui.theme.AppMonoText
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,14 +69,6 @@ sealed class AutoWriteDecision {
     data class ExceedsLimit(val actualBytes: Int, val limitBytes: Int) : AutoWriteDecision()
     data class WriteInline(val text: String) : AutoWriteDecision()
     data object FetchAndWrite : AutoWriteDecision()
-}
-
-private enum class ClipboardFilter(val label: String) {
-    All("全部"),
-    Synced("已同步"),
-    LocalOnly("仅本地"),
-    ServerOnly("仅云端"),
-    Failed("失败"),
 }
 
 /**
@@ -181,7 +139,7 @@ fun formatSafeClipboardStatusSummary(entry: ClipboardEntry?): String? {
 }
 
 class ClipboardPlugin(
-    private val configStore: ServerConfigStore,
+    internal val configStore: ServerConfigStore,
     private val storage: ClipboardHistoryStorage = InMemoryClipboardHistoryStorage(),
 ) : BackgroundPlugin {
 
@@ -211,11 +169,12 @@ class ClipboardPlugin(
     val syncStatus: StateFlow<ClipboardSyncStatus> = _syncStatus.asStateFlow()
 
     private val _loadedRemotePage = MutableStateFlow(0)
+    internal val loadedRemotePage: StateFlow<Int> = _loadedRemotePage.asStateFlow()
     private val _hasMoreRemote = MutableStateFlow(false)
     val hasMoreRemote: StateFlow<Boolean> = _hasMoreRemote.asStateFlow()
 
     @Volatile
-    private var initialRemoteSyncAttempted = false
+    internal var initialRemoteSyncAttempted = false
 
     init {
         AppRuntime.appScope.launch {
@@ -254,6 +213,8 @@ class ClipboardPlugin(
         val tsMs = tsSec * 1000L
         val signalHash = hash.ifBlank { message.id }
         val textBytes = obj.optInt("text_bytes", rawText.toByteArray(Charsets.UTF_8).size)
+        val reportedSize = obj.optLong("size", textBytes.toLong()).coerceAtLeast(0L)
+        val reportedContentHash = obj.optString("content_hash").trim().uppercase(Locale.US)
         val fileName = obj.optString("file")
 
         val entry = ClipboardEntry(
@@ -278,18 +239,24 @@ class ClipboardPlugin(
             ).copy(signalHash = signalHash)
         } else {
             val existing = storage.getBySignalHash(signalHash)
+            val resolvedHash = existing?.contentHash?.takeIf { it.isNotBlank() } ?: reportedContentHash
+            val resolvedProfileId = existing?.profileId
+                ?: if (resolvedHash.isNotBlank()) SyncClipboardProfile.profileId(type, resolvedHash) else "signal-$signalHash"
+            val hasLocal = if (type == "Text") existing?.fullText != null else !existing?.localFilePath.isNullOrBlank()
             ClipboardHistoryEntity(
-                profileId = existing?.profileId ?: "signal-$signalHash",
+                profileId = resolvedProfileId,
                 type = type,
-                contentHash = existing?.contentHash.orEmpty(),
+                contentHash = resolvedHash,
                 signalHash = signalHash,
                 title = existing?.title,
-                previewText = existing?.previewText.orEmpty(),
+                previewText = existing?.previewText?.takeIf { it.isNotBlank() } ?: fileName,
                 fullText = existing?.fullText,
                 hasData = true,
                 fileName = fileName,
-                size = textBytes.toLong(),
-                syncState = if (existing?.fullText != null) {
+                size = if (reportedSize > 0L) reportedSize else textBytes.toLong(),
+                localFilePath = existing?.localFilePath,
+                transferDataHash = existing?.transferDataHash,
+                syncState = if (hasLocal) {
                     ClipboardSyncState.SYNCED.name
                 } else {
                     ClipboardSyncState.SERVER_ONLY.name
@@ -536,6 +503,121 @@ class ClipboardPlugin(
     }
 
     /**
+     * Uploads a staged local Image or File to SyncClipboard 3.3.6+ while persisting
+     * UPLOADING -> SYNCED / SYNC_ERROR state in Room.
+     */
+    suspend fun uploadStagedMediaAndRecord(media: StagedLocalMedia): Result<UploadedMediaResult> {
+        val cfg = configStore.current
+        val nowMs = System.currentTimeMillis()
+        val profileId = SyncClipboardProfile.profileId(media.type, media.profileHash)
+        val existing = storage.getById(profileId)
+
+        val uploadingEntity = ClipboardHistoryMerger.buildLocalMediaEntity(
+            type = media.type,
+            fileName = media.fileName,
+            profileHash = media.profileHash,
+            transferDataHash = media.transferDataHash,
+            sizeBytes = media.sizeBytes,
+            localFilePath = media.file.absolutePath,
+            state = ClipboardSyncState.UPLOADING,
+            nowMs = nowMs,
+            existing = existing,
+        )
+        storage.upsert(uploadingEntity)
+        _syncStatus.update {
+            it.copy(
+                phase = SyncOpPhase.SYNCING,
+                lastActionLabel = "正在上传 ${media.fileName}…",
+                lastError = null,
+                localHash = media.profileHash,
+            )
+        }
+
+        val res = withContext(Dispatchers.IO) {
+            SyncClipboardClient.uploadMedia(
+                config = cfg,
+                type = media.type,
+                fileName = media.fileName,
+                file = media.file,
+                mimeType = media.mimeType,
+            )
+        }
+        val finishedMs = System.currentTimeMillis()
+        res.onSuccess { uploaded ->
+            storage.upsert(
+                uploadingEntity.copy(
+                    syncState = ClipboardSyncState.SYNCED.name,
+                    lastError = null,
+                    lastModifiedMs = finishedMs,
+                    lastAccessedMs = finishedMs,
+                ),
+            )
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.SUCCESS,
+                    lastActionLabel = "已上传 [${uploaded.type}] ${uploaded.fileName}",
+                    lastSuccessAtMs = finishedMs,
+                    lastError = null,
+                    cloudType = uploaded.type,
+                    cloudHash = uploaded.profileHash,
+                    cloudPreview = uploaded.fileName,
+                    cloudSyncedAtMs = finishedMs,
+                    localHash = uploaded.profileHash,
+                    alignment = AlignmentState.IN_SYNC,
+                )
+            }
+        }.onFailure { err ->
+            val errMsg = err.message ?: "媒体上传失败"
+            storage.upsert(
+                uploadingEntity.copy(
+                    syncState = ClipboardSyncState.SYNC_ERROR.name,
+                    lastError = errMsg,
+                    lastModifiedMs = finishedMs,
+                ),
+            )
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.ERROR,
+                    lastActionLabel = "媒体上传失败",
+                    lastError = errMsg,
+                    localHash = media.profileHash,
+                    alignment = ClipboardHistoryMerger.computeAlignment(
+                        cfg.isSyncClipboardConfigured(),
+                        media.profileHash,
+                        it.cloudHash,
+                    ),
+                )
+            }
+        }
+        return res
+    }
+
+    fun uploadMediaFromUri(
+        context: Context,
+        uri: Uri,
+        forcedType: String? = null,
+        onFinished: () -> Unit = {},
+    ) {
+        AppRuntime.appScope.launch {
+            val staged = withContext(Dispatchers.IO) {
+                ClipboardMediaStore.stageFromUri(context, uri, forcedType)
+            }
+            val result = staged.fold(
+                onSuccess = { media -> uploadStagedMediaAndRecord(media) },
+                onFailure = { err -> Result.failure(err) },
+            )
+            withContext(Dispatchers.Main) {
+                val msg = result.fold(
+                    onSuccess = { "已上传 ${it.fileName} 到 SyncClipboard" },
+                    onFailure = { "上传失败: ${it.message}" },
+                )
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                onFinished()
+            }
+        }
+    }
+
+    /**
      * Pulls the current cloud clipboard, persists it to Room as SYNCED, and updates alignment.
      */
     suspend fun pullLatestAndRecord(): Result<RemoteClipboardProfile> {
@@ -776,12 +858,24 @@ class ClipboardPlugin(
 
     fun triggerUploadFromLocal(context: Context, onFinished: () -> Unit = {}) {
         val cm = context.getSystemService(ClipboardManager::class.java)
-        val text = cm.primaryClip
-            ?.takeIf { it.itemCount > 0 }
-            ?.getItemAt(0)
-            ?.coerceToText(context)
-            ?.toString()
-            .orEmpty()
+        val clip = cm.primaryClip
+        val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+        val uri = item?.uri
+        val hasImageMime = clip?.description?.let { desc ->
+            (0 until desc.mimeTypeCount).any { desc.getMimeType(it).startsWith("image/", ignoreCase = true) }
+        } == true
+
+        if (uri != null && (hasImageMime || item.text.isNullOrBlank())) {
+            uploadMediaFromUri(
+                context = context,
+                uri = uri,
+                forcedType = if (hasImageMime) "Image" else null,
+                onFinished = onFinished,
+            )
+            return
+        }
+
+        val text = item?.coerceToText(context)?.toString().orEmpty()
         if (text.isBlank()) {
             Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
             onFinished()
@@ -802,24 +896,141 @@ class ClipboardPlugin(
     }
 
     fun triggerPullLatest(context: Context, onFinished: () -> Unit = {}) {
-        val cfg = configStore.current
         AppRuntime.appScope.launch {
-            val res = pullLatestAndRecord()
+            triggerPullLatestSuspend(context)
             withContext(Dispatchers.Main) {
-                res.onSuccess { profile ->
-                    if (profile.type == "Text" && profile.clipboard.isNotEmpty()) {
-                        context.copyRemoteText(
-                            text = profile.clipboard,
-                            success = "已拉取并写入本机剪贴板",
-                            maskPreview = cfg.maskClipboardPreview,
-                        )
-                    } else {
-                        Toast.makeText(context, "远端为 [${profile.type}] ${profile.file}", Toast.LENGTH_SHORT).show()
-                    }
-                }.onFailure { err ->
-                    Toast.makeText(context, "拉取失败: ${err.message}", Toast.LENGTH_SHORT).show()
-                }
                 onFinished()
+            }
+        }
+    }
+
+    suspend fun triggerPullLatestSuspend(context: Context) {
+        val cfg = configStore.current
+        val res = pullLatestAndRecord()
+        res.onSuccess { profile ->
+            if (profile.type == "Text" && profile.clipboard.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    context.copyRemoteText(
+                        text = profile.clipboard,
+                        success = "已拉取并写入本机剪贴板",
+                        maskPreview = cfg.maskClipboardPreview,
+                    )
+                }
+            } else if (profile.type != "Text" && profile.file.isNotBlank()) {
+                downloadCurrentRemoteMediaAndHandle(context, profile)
+            } else {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "远端剪贴板为空", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.onFailure { err ->
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "拉取失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private suspend fun downloadCurrentRemoteMediaAndHandle(
+        context: Context,
+        profile: RemoteClipboardProfile,
+    ) {
+        val cfg = configStore.current
+        val nowMs = System.currentTimeMillis()
+        val contentHash = profile.resolvedContentHash()
+        val profileId = SyncClipboardProfile.profileId(profile.type, contentHash)
+        val destFile = ClipboardMediaStore.destinationFile(context, profileId, profile.file)
+
+        _syncStatus.update {
+            it.copy(
+                phase = SyncOpPhase.SYNCING,
+                lastActionLabel = "正在下载 [${profile.type}] ${profile.file}…",
+                lastError = null,
+            )
+        }
+
+        val dlRes = withContext(Dispatchers.IO) {
+            SyncClipboardClient.downloadCurrentMedia(
+                config = cfg,
+                fileName = profile.file,
+                destFile = destFile,
+                expectedTransferHash = profile.transferDataHash,
+                expectedProfileHash = profile.remoteHash,
+                type = profile.type,
+            )
+        }
+
+        dlRes.onSuccess { downloaded ->
+            ClipboardMediaStore.trimCacheIfNeeded(context)
+            val resolvedHash = profile.remoteHash?.takeIf { it.isNotBlank() }
+                ?: SyncClipboardProfile.computeFileProfileHash(profile.file, downloaded.transferDataHash)
+            val officialId = SyncClipboardProfile.profileId(profile.type, resolvedHash)
+            val existing = storage.getById(officialId)
+            storage.upsert(
+                ClipboardHistoryMerger.buildLocalMediaEntity(
+                    type = profile.type,
+                    fileName = profile.file,
+                    profileHash = resolvedHash,
+                    transferDataHash = downloaded.transferDataHash,
+                    sizeBytes = downloaded.sizeBytes,
+                    localFilePath = downloaded.file.absolutePath,
+                    state = ClipboardSyncState.SYNCED,
+                    nowMs = nowMs,
+                    existing = existing,
+                ).copy(signalHash = profile.signalHash),
+            )
+            val savedPath = withContext(Dispatchers.IO) {
+                ClipboardMediaStore.saveToPublicStorage(
+                    context = context,
+                    sourceFile = downloaded.file,
+                    fileName = profile.file,
+                    type = profile.type,
+                    mimeType = downloaded.contentType,
+                ).getOrNull()
+            }
+            val copiedImage = if (profile.type == "Image") {
+                withContext(Dispatchers.Main) {
+                    ClipboardMediaStore.copyImageToSystemClipboard(context, downloaded.file)
+                }
+            } else {
+                false
+            }
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.SUCCESS,
+                    lastActionLabel = "已下载 [${profile.type}] ${profile.file}",
+                    lastSuccessAtMs = System.currentTimeMillis(),
+                    lastError = null,
+                    cloudType = profile.type,
+                    cloudHash = resolvedHash,
+                    cloudPreview = profile.file,
+                    localHash = if (copiedImage) resolvedHash else it.localHash,
+                    alignment = if (copiedImage) AlignmentState.IN_SYNC else it.alignment,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                val toastMsg = when {
+                    profile.type == "Image" && copiedImage && savedPath != null ->
+                        "已复制图片到剪贴板并保存到 $savedPath"
+                    profile.type == "Image" && copiedImage ->
+                        "已复制图片到本机剪贴板"
+                    savedPath != null ->
+                        "已保存文件到 $savedPath"
+                    else ->
+                        "已下载 ${profile.file}"
+                }
+                Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+            }
+        }.onFailure { err ->
+            val errMsg = err.message ?: "下载失败"
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.ERROR,
+                    lastActionLabel = "媒体下载失败",
+                    lastError = errMsg,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "下载失败: $errMsg", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -880,7 +1091,7 @@ class ClipboardPlugin(
             latest == null -> if (config.autoWriteClipboard) {
                 "自动写入待命中 · 上限 ${config.autoWriteMaxKb} KB"
             } else {
-                "已就绪 · 支持云端历史与 20 MiB 长文本"
+                "已就绪 · 支持文本、图片与文件同步（最大 100 MiB）"
             }
             latest.autoWritten -> "${timeFmt.format(Date(latest.lastAccessedMs))} 已自动写入本机"
             latest.stateEnum == ClipboardSyncState.SYNCED ->
@@ -925,7 +1136,7 @@ class ClipboardPlugin(
 
         // Always pull directly from SyncClipboard HTTPS server on click (never embed plaintext in notification)
         val latest = _records.value.firstOrNull()
-        if (latest != null && latest.type == "Text") {
+        if (latest != null) {
             val copyIntent = Intent(context, ClipboardProxyActivity::class.java).apply {
                 action = ClipboardProxyActivity.ACTION_PULL_AND_COPY
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -943,473 +1154,10 @@ class ClipboardPlugin(
 
     @Composable
     override fun Content() {
-        val context = LocalContext.current
-        val navigator = LocalShellNavigator.current
-        val config by configStore.config.collectAsState()
-        val history by records.collectAsState()
-        val status by syncStatus.collectAsState()
-        val loadedRemotePage by _loadedRemotePage.collectAsState()
-        val canLoadMore by hasMoreRemote.collectAsState()
-        val connStatus by UnifiedPushService.status.collectAsState()
-
-        var busy by remember { mutableStateOf(false) }
-        var showSearchBar by remember { mutableStateOf(false) }
-        var searchQuery by remember { mutableStateOf("") }
-        var selectedFilter by remember { mutableStateOf(ClipboardFilter.All) }
-        val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-
-        // Automatically inspect local clipboard on foreground resume & run initial cloud history sync
-        LaunchedEffect(config.isSyncClipboardConfigured()) {
-            delay(180L)
-            inspectLocalClipboardOnForeground(context)
-            if (config.isSyncClipboardConfigured() && !initialRemoteSyncAttempted) {
-                initialRemoteSyncAttempted = true
-                syncCloudHistory(page = 1, checkCapabilities = true)
-            }
-        }
-
-        DisposableEffect(context) {
-            val owner = context as? LifecycleOwner
-            val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME) {
-                    AppRuntime.appScope.launch(Dispatchers.Main) {
-                        delay(180L)
-                        inspectLocalClipboardOnForeground(context)
-                    }
-                }
-            }
-            owner?.lifecycle?.addObserver(observer)
-            onDispose { owner?.lifecycle?.removeObserver(observer) }
-        }
-
-        val failedCount = remember(history) { history.count { it.stateEnum == ClipboardSyncState.SYNC_ERROR } }
-        val syncedCount = remember(history) { history.count { it.stateEnum == ClipboardSyncState.SYNCED } }
-        val localCount = remember(history) { history.count { it.stateEnum == ClipboardSyncState.LOCAL_ONLY } }
-        val serverCount = remember(history) { history.count { it.stateEnum == ClipboardSyncState.SERVER_ONLY } }
-
-        val filtered = remember(history, selectedFilter, searchQuery) {
-            val q = searchQuery.trim()
-            history.filter { item ->
-                val stateMatch = when (selectedFilter) {
-                    ClipboardFilter.All -> true
-                    ClipboardFilter.Synced -> item.stateEnum == ClipboardSyncState.SYNCED
-                    ClipboardFilter.LocalOnly -> item.stateEnum == ClipboardSyncState.LOCAL_ONLY
-                    ClipboardFilter.ServerOnly -> item.stateEnum == ClipboardSyncState.SERVER_ONLY
-                    ClipboardFilter.Failed -> item.stateEnum == ClipboardSyncState.SYNC_ERROR
-                }
-                val queryMatch = q.isEmpty() ||
-                    item.previewText.contains(q, ignoreCase = true) ||
-                    (item.fullText?.contains(q, ignoreCase = true) == true) ||
-                    (item.title?.contains(q, ignoreCase = true) == true) ||
-                    item.fileName.contains(q, ignoreCase = true) ||
-                    item.contentHash.contains(q, ignoreCase = true)
-                stateMatch && queryMatch
-            }
-        }
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            AppTopHeader(
-                title = "剪贴板",
-                subtitle = status.serverVersion?.let { "SyncClipboard $it · 双向历史" } ?: "SyncClipboard 3.3.6 · 直连同步",
-                actions = {
-                    StatusPill(
-                        text = if (connStatus.connected) "通道在线" else "通道离线",
-                        dotColor = if (connStatus.connected) AppColors.EmeraldDot else AppColors.AmberDot,
-                        containerColor = if (connStatus.connected) {
-                            AppColors.SecondaryContainer.copy(alpha = 0.7f)
-                        } else {
-                            AppColors.TertiaryContainer
-                        },
-                        contentColor = if (connStatus.connected) {
-                            AppColors.OnSecondaryContainer
-                        } else {
-                            AppColors.OnTertiaryContainer
-                        },
-                    )
-                    IconButton(
-                        enabled = status.phase != SyncOpPhase.SYNCING,
-                        onClick = {
-                            if (!config.isSyncClipboardConfigured()) {
-                                navigator.openSettings(SettingsSubPage.ClipboardConfig)
-                            } else {
-                                inspectLocalClipboardOnForeground(context)
-                                AppRuntime.appScope.launch {
-                                    syncCloudHistory(page = 1, checkCapabilities = status.supportsHistorySync == null)
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Sync,
-                            contentDescription = "刷新云端历史",
-                            tint = AppColors.Primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            showSearchBar = !showSearchBar
-                            if (!showSearchBar) searchQuery = ""
-                        },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
-                            contentDescription = "搜索剪贴板历史",
-                            tint = if (showSearchBar) AppColors.Primary else AppColors.InkMuted,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                },
-            )
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                // 1. Live Sync Status Card (answers "did it actually sync?")
-                item(key = "sync_status_card") {
-                    ClipboardSyncStatusCard(
-                        status = status,
-                        timeFmt = timeFmt,
-                        onRefresh = {
-                            if (!config.isSyncClipboardConfigured()) {
-                                navigator.openSettings(SettingsSubPage.ClipboardConfig)
-                            } else {
-                                inspectLocalClipboardOnForeground(context)
-                                AppRuntime.appScope.launch {
-                                    syncCloudHistory(page = 1, checkCapabilities = true)
-                                }
-                            }
-                        },
-                        onPullLatest = {
-                            if (!busy) {
-                                busy = true
-                                triggerPullLatest(context) { busy = false }
-                            }
-                        },
-                        onOpenSettings = { navigator.openSettings(SettingsSubPage.ClipboardConfig) },
-                    )
-                }
-
-                // 2. Primary Dual Action Bar
-                item(key = "actions") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Button(
-                            enabled = !busy,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = AppColors.Primary,
-                                contentColor = Color.White,
-                            ),
-                            onClick = {
-                                if (!config.isSyncClipboardConfigured()) {
-                                    navigator.openSettings(SettingsSubPage.ClipboardConfig)
-                                } else {
-                                    busy = true
-                                    triggerUploadFromLocal(context) { busy = false }
-                                }
-                            },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Upload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("上传本机", style = MaterialTheme.typography.labelLarge)
-                        }
-
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(enabled = !busy) {
-                                    if (!config.isSyncClipboardConfigured()) {
-                                        navigator.openSettings(SettingsSubPage.ClipboardConfig)
-                                    } else {
-                                        busy = true
-                                        triggerPullLatest(context) { busy = false }
-                                    }
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            color = AppColors.PrimaryTint,
-                            border = BorderStroke(1.dp, AppColors.PrimaryBorder.copy(alpha = 0.7f)),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Download,
-                                    contentDescription = null,
-                                    tint = AppColors.Primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "拉取最新",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = AppColors.Primary,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 3. Compact Auto-Write & Privacy Toggle Strip
-                item(key = "privacy_banner") {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (config.autoWriteClipboard) AppColors.PrimaryTint.copy(alpha = 0.65f) else AppColors.SurfaceLow,
-                        border = BorderStroke(
-                            1.dp,
-                            if (config.autoWriteClipboard) AppColors.PrimaryBorder.copy(alpha = 0.7f) else AppColors.Hairline,
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { navigator.openSettings(SettingsSubPage.ClipboardConfig) }
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (config.autoWriteClipboard) Icons.Rounded.Bolt else Icons.Rounded.VerifiedUser,
-                                contentDescription = null,
-                                tint = AppColors.Primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = if (config.autoWriteClipboard) {
-                                    val maskLabel = if (config.maskClipboardPreview) " · 隐私打码" else ""
-                                    "自动写入已开（≤${config.autoWriteMaxKb} KB$maskLabel）· 点此调参"
-                                } else {
-                                    "隐私信号模式 · 明文不经 ntfy · 右侧可开启自动写入"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AppColors.InkSecondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = config.autoWriteClipboard,
-                                onCheckedChange = { enabled ->
-                                    if (enabled && !config.isSyncClipboardConfigured()) {
-                                        Toast.makeText(context, "请先配置 SyncClipboard 服务器与凭据", Toast.LENGTH_SHORT).show()
-                                        navigator.openSettings(SettingsSubPage.ClipboardConfig)
-                                    } else {
-                                        configStore.save(config.copy(autoWriteClipboard = enabled))
-                                        val msg = if (enabled) {
-                                            "已开启自动写入本机（≤${config.autoWriteMaxKb} KB）"
-                                        } else {
-                                            "已切换为手动点击拉取模式"
-                                        }
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = AppColors.Primary,
-                                ),
-                            )
-                        }
-                    }
-                }
-
-                // 4. Optional Search Box
-                if (showSearchBar) {
-                    item(key = "search_box") {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("搜索标题、正文、文件名或 SHA-256…") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = AppColors.InkMuted,
-                                )
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = cleanInputColors(),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-
-                // 5. Status Filter Chips Bar
-                item(key = "status_filters") {
-                    val chips = listOf(
-                        Triple(ClipboardFilter.All, history.size, true),
-                        Triple(ClipboardFilter.Synced, syncedCount, true),
-                        Triple(ClipboardFilter.LocalOnly, localCount, true),
-                        Triple(ClipboardFilter.ServerOnly, serverCount, true),
-                        Triple(ClipboardFilter.Failed, failedCount, failedCount > 0 || selectedFilter == ClipboardFilter.Failed),
-                    ).filter { it.third }
-
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(chips, key = { it.first.name }) { (filter, count, _) ->
-                            val active = selectedFilter == filter
-                            val isErrChip = filter == ClipboardFilter.Failed
-                            Surface(
-                                shape = CircleShape,
-                                color = when {
-                                    active && isErrChip -> AppColors.Error
-                                    active -> AppColors.Primary
-                                    isErrChip -> AppColors.ErrorContainer
-                                    else -> AppColors.SurfaceLowest
-                                },
-                                border = if (active || isErrChip) null else BorderStroke(1.dp, AppColors.Hairline),
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable { selectedFilter = filter },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Text(
-                                        text = filter.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = when {
-                                            active -> Color.White
-                                            isErrChip -> AppColors.OnErrorContainer
-                                            else -> AppColors.InkPrimary
-                                        },
-                                    )
-                                    Text(
-                                        text = count.toString(),
-                                        style = AppMonoText.Caption,
-                                        color = when {
-                                            active -> Color.White.copy(alpha = 0.9f)
-                                            isErrChip -> AppColors.OnErrorContainer
-                                            else -> AppColors.InkMuted
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 6. History Stream Header
-                item(key = "history_header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "本地与云端历史 (${filtered.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = AppColors.InkPrimary,
-                        )
-                        if (history.isNotEmpty()) {
-                            Text(
-                                text = "清空本地缓存",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AppColors.InkMuted,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        clearHistory()
-                                        Toast.makeText(context, "已清空本地缓存历史（不影响云端）", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
-                }
-
-                if (filtered.isEmpty()) {
-                    item(key = "empty") {
-                        HairlineCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 24.dp, vertical = 30.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentPasteOff,
-                                    contentDescription = null,
-                                    tint = AppColors.InkMuted,
-                                    modifier = Modifier.size(32.dp),
-                                )
-                                Text(
-                                    text = if (history.isEmpty()) "暂无剪贴板历史记录" else "当前筛选条件下无记录",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = AppColors.InkPrimary,
-                                )
-                                Text(
-                                    text = if (config.isSyncClipboardConfigured()) {
-                                        "点击右上角同步图标拉取 SyncClipboard 云端历史，或上传本机剪贴板。"
-                                    } else {
-                                        "请先在「设置 → 剪贴板同步」填入 SyncClipboard 地址与凭据。"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AppColors.InkMuted,
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    items(filtered, key = { it.profileId }) { item ->
-                        ClipboardHistoryEntityCard(
-                            item = item,
-                            timeText = timeFmt.format(Date(item.lastAccessedMs)),
-                            onCardClick = { handleRecordPrimaryClick(context, item) },
-                            onSyncActionClick = { handleRecordSyncAction(context, item) },
-                        )
-                    }
-
-                    if (canLoadMore && selectedFilter == ClipboardFilter.All && searchQuery.isBlank()) {
-                        item(key = "load_more") {
-                            OutlinedButton(
-                                enabled = status.phase != SyncOpPhase.SYNCING,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, AppColors.Hairline),
-                                onClick = {
-                                    val nextPage = loadedRemotePage + 1
-                                    AppRuntime.appScope.launch {
-                                        syncCloudHistory(page = nextPage, checkCapabilities = false)
-                                    }
-                                },
-                            ) {
-                                Text(
-                                    text = "加载更多云端历史（第 ${loadedRemotePage + 1} 页）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = AppColors.Primary,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        ClipboardPluginScreen(this)
     }
 
-    private fun handleRecordPrimaryClick(context: Context, item: ClipboardHistoryEntity) {
+    internal fun handleRecordPrimaryClick(context: Context, item: ClipboardHistoryEntity) {
         val cfg = configStore.current
         val cached = item.fullText
         if (cached != null) {
@@ -1435,11 +1183,20 @@ class ClipboardPlugin(
         }
 
         if (item.type != "Text") {
-            Toast.makeText(
-                context,
-                "当前暂不支持直接复制 [${item.type}] ${item.fileName}",
-                Toast.LENGTH_SHORT,
-            ).show()
+            val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+            if (localFile != null) {
+                if (item.type.equals("Image", ignoreCase = true)) {
+                    val ok = ClipboardMediaStore.copyImageToSystemClipboard(context, localFile)
+                    val msg = if (ok) "已复制图片到本机剪贴板" else "系统不支持写入该图片，可点击下方保存或分享"
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                } else {
+                    if (!ClipboardMediaStore.shareMedia(context, localFile, item.type)) {
+                        Toast.makeText(context, "未找到可打开该文件的应用", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else {
+                downloadMediaRecordAndHandle(context, item)
+            }
             return
         }
 
@@ -1447,7 +1204,7 @@ class ClipboardPlugin(
         downloadRecordAndCopy(context, item)
     }
 
-    private fun handleRecordSyncAction(context: Context, item: ClipboardHistoryEntity) {
+    internal fun handleRecordSyncAction(context: Context, item: ClipboardHistoryEntity) {
         val cfg = configStore.current
         if (!cfg.isSyncClipboardConfigured()) {
             Toast.makeText(context, "请先配置 SyncClipboard 服务器", Toast.LENGTH_SHORT).show()
@@ -1458,17 +1215,42 @@ class ClipboardPlugin(
             ClipboardSyncState.LOCAL_ONLY,
             ClipboardSyncState.SYNC_ERROR,
             -> {
-                val text = item.fullText
-                if (text != null) {
-                    AppRuntime.appScope.launch {
-                        val res = uploadTextAndRecord(text)
-                        withContext(Dispatchers.Main) {
-                            val msg = if (res.isSuccess) "已同步到云端" else "同步失败: ${res.exceptionOrNull()?.message}"
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                if (item.type != "Text") {
+                    val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+                    if (localFile != null) {
+                        val mediaName = item.fileName.ifBlank { localFile.name }
+                        val staged = StagedLocalMedia(
+                            type = item.type,
+                            fileName = mediaName,
+                            mimeType = ClipboardMediaStore.guessMimeType(mediaName, item.type),
+                            file = localFile,
+                            sizeBytes = localFile.length(),
+                            transferDataHash = item.transferDataHash.orEmpty(),
+                            profileHash = item.contentHash,
+                        )
+                        AppRuntime.appScope.launch {
+                            val res = uploadStagedMediaAndRecord(staged)
+                            withContext(Dispatchers.Main) {
+                                val msg = if (res.isSuccess) "已同步到云端" else "同步失败: ${res.exceptionOrNull()?.message}"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
                         }
+                    } else {
+                        downloadMediaRecordAndHandle(context, item)
                     }
                 } else {
-                    downloadRecordAndCopy(context, item)
+                    val text = item.fullText
+                    if (text != null) {
+                        AppRuntime.appScope.launch {
+                            val res = uploadTextAndRecord(text)
+                            withContext(Dispatchers.Main) {
+                                val msg = if (res.isSuccess) "已同步到云端" else "同步失败: ${res.exceptionOrNull()?.message}"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    } else {
+                        downloadRecordAndCopy(context, item)
+                    }
                 }
             }
 
@@ -1476,7 +1258,7 @@ class ClipboardPlugin(
                 if (item.type == "Text") {
                     downloadRecordAndCopy(context, item)
                 } else {
-                    Toast.makeText(context, "暂不支持下载 [${item.type}] 附件", Toast.LENGTH_SHORT).show()
+                    downloadMediaRecordAndHandle(context, item)
                 }
             }
 
@@ -1631,606 +1413,169 @@ class ClipboardPlugin(
             }
         }
     }
-}
 
-@Composable
-private fun ClipboardSyncStatusCard(
-    status: ClipboardSyncStatus,
-    timeFmt: SimpleDateFormat,
-    onRefresh: () -> Unit,
-    onPullLatest: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val dotColor = when {
-        status.alignment == AlignmentState.NOT_CONFIGURED -> AppColors.InkMuted
-        status.phase == SyncOpPhase.ERROR -> AppColors.ErrorDot
-        status.phase == SyncOpPhase.SYNCING -> AppColors.PrimaryAccent
-        status.alignment == AlignmentState.IN_SYNC -> AppColors.EmeraldDot
-        status.alignment == AlignmentState.CLOUD_NEWER -> AppColors.AmberDot
-        else -> AppColors.EmeraldDot
-    }
+    private fun downloadMediaRecordAndHandle(context: Context, item: ClipboardHistoryEntity) {
+        val cfg = configStore.current
+        if (!cfg.isSyncClipboardConfigured()) {
+            Toast.makeText(context, "请先配置 SyncClipboard 服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val mediaName = item.fileName.ifBlank { item.previewText.ifBlank { "${item.type}.bin" } }
+        val destFile = ClipboardMediaStore.destinationFile(context, item.profileId, mediaName)
 
-    val headerTint = when {
-        status.phase == SyncOpPhase.ERROR -> AppColors.ErrorContainer.copy(alpha = 0.5f)
-        status.alignment == AlignmentState.IN_SYNC -> AppColors.SecondaryContainer.copy(alpha = 0.45f)
-        status.alignment == AlignmentState.CLOUD_NEWER -> AppColors.TertiaryContainer.copy(alpha = 0.55f)
-        else -> AppColors.PrimaryTint.copy(alpha = 0.55f)
-    }
-
-    val alignmentPill = when (status.alignment) {
-        AlignmentState.NOT_CONFIGURED -> Triple("未配置", AppColors.SurfaceLow, AppColors.InkMuted)
-        AlignmentState.IN_SYNC -> Triple("本机已一致", AppColors.SecondaryContainer, AppColors.OnSecondaryContainer)
-        AlignmentState.CLOUD_NEWER -> Triple("云端有更新", AppColors.TertiaryContainer, AppColors.OnTertiaryContainer)
-        AlignmentState.LOCAL_EMPTY -> Triple("本机为空", AppColors.SurfaceLow, AppColors.InkMuted)
-        AlignmentState.UNKNOWN -> Triple("待核对", AppColors.SurfaceLow, AppColors.InkSecondary)
-    }
-
-    HairlineCard(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 18.dp,
-        borderColor = if (status.phase == SyncOpPhase.ERROR) AppColors.ErrorDot.copy(alpha = 0.4f) else AppColors.Hairline,
-    ) {
-        // Top status bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(headerTint)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                if (status.phase == SyncOpPhase.SYNCING) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = AppColors.Primary,
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
-                    )
-                }
-                Text(
-                    text = status.lastActionLabel,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (status.phase == SyncOpPhase.ERROR) AppColors.OnErrorContainer else AppColors.InkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        AppRuntime.appScope.launch {
+            storage.upsert(item.copy(syncState = ClipboardSyncState.DOWNLOADING.name, lastError = null))
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.SYNCING,
+                    lastActionLabel = "正在下载 [${item.type}] $mediaName…",
+                    lastError = null,
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            TagPill(
-                text = alignmentPill.first,
-                containerColor = alignmentPill.second,
-                contentColor = alignmentPill.third,
-            )
-        }
 
-        HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
-
-        // Compact telemetry details
-        Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (status.phase == SyncOpPhase.ERROR && !status.lastError.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = status.lastError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppColors.OnErrorContainer,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+            val dlRes = withContext(Dispatchers.IO) {
+                if (item.isOfficialRecord) {
+                    SyncClipboardClient.downloadHistoryMedia(
+                        config = cfg,
+                        profileId = item.profileId,
+                        fileName = mediaName,
+                        destFile = destFile,
+                        expectedProfileHash = item.contentHash.takeIf { it.isNotBlank() },
+                        type = item.type,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = CircleShape,
-                        color = AppColors.ErrorContainer,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable(onClick = onRefresh),
-                    ) {
-                        Text(
-                            text = "重试",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AppColors.OnErrorContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            } else if (status.alignment == AlignmentState.NOT_CONFIGURED) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenSettings),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "点击前往配置 SyncClipboard 服务器与凭据",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppColors.InkMuted,
-                    )
-                    Text(
-                        text = "去配置 →",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppColors.Primary,
+                } else {
+                    SyncClipboardClient.downloadCurrentMedia(
+                        config = cfg,
+                        fileName = mediaName,
+                        destFile = destFile,
+                        expectedProfileHash = item.contentHash.takeIf { it.isNotBlank() },
+                        type = item.type,
                     )
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    val cloudInfo = buildString {
-                        append("云端最新：")
-                        if (!status.cloudPreview.isNullOrBlank()) {
-                            append(status.cloudPreview.replace("\n", " ").take(26))
-                        } else if (!status.cloudType.isNullOrBlank()) {
-                            append("[${status.cloudType}]")
-                        } else {
-                            append("点击右上角刷新核对")
-                        }
-                    }
-                    Text(
-                        text = cloudInfo,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppColors.InkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (status.alignment == AlignmentState.CLOUD_NEWER) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "拉取对齐",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AppColors.Primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(onClick = onPullLatest)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val hashText = status.cloudHash?.let { "云端 #${it.take(8)}" } ?: "云端 #--"
-                    val timeText = (status.cloudSyncedAtMs ?: status.lastSuccessAtMs)?.let {
-                        timeFmt.format(Date(it))
-                    } ?: "--:--:--"
-                    val capText = when (status.supportsHistorySync) {
-                        true -> "云端历史已接入"
-                        false -> "仅快照模式"
-                        null -> "待探测能力"
+            val nowMs = System.currentTimeMillis()
+            dlRes.onSuccess { downloaded ->
+                ClipboardMediaStore.trimCacheIfNeeded(context)
+                val resolvedHash = item.contentHash.ifBlank {
+                    SyncClipboardProfile.computeFileProfileHash(mediaName, downloaded.transferDataHash)
+                }
+                val officialId = SyncClipboardProfile.profileId(item.type, resolvedHash)
+                if (!item.isOfficialRecord && item.profileId != officialId) {
+                    storage.deleteById(item.profileId)
+                }
+                storage.upsert(
+                    item.copy(
+                        profileId = officialId,
+                        contentHash = resolvedHash,
+                        fileName = mediaName,
+                        previewText = mediaName,
+                        size = downloaded.sizeBytes,
+                        localFilePath = downloaded.file.absolutePath,
+                        transferDataHash = downloaded.transferDataHash,
+                        syncState = ClipboardSyncState.SYNCED.name,
+                        lastError = null,
+                        lastAccessedMs = nowMs,
+                        remoteExpired = false,
+                    ),
+                )
+
+                val copiedImage = if (item.type.equals("Image", ignoreCase = true)) {
+                    withContext(Dispatchers.Main) {
+                        ClipboardMediaStore.copyImageToSystemClipboard(context, downloaded.file)
                     }
-                    Text(
-                        text = "$hashText · $capText",
-                        style = AppMonoText.Caption,
-                        color = AppColors.InkMuted,
+                } else {
+                    false
+                }
+                val savedPath = withContext(Dispatchers.IO) {
+                    ClipboardMediaStore.saveToPublicStorage(
+                        context = context,
+                        sourceFile = downloaded.file,
+                        fileName = mediaName,
+                        type = item.type,
+                        mimeType = downloaded.contentType,
+                    ).getOrNull()
+                }
+                _syncStatus.update { cur ->
+                    val localHash = if (copiedImage) resolvedHash else cur.localHash
+                    cur.copy(
+                        phase = SyncOpPhase.SUCCESS,
+                        lastActionLabel = "已下载 [${item.type}] $mediaName",
+                        lastSuccessAtMs = nowMs,
+                        lastError = null,
+                        localHash = localHash,
+                        alignment = ClipboardHistoryMerger.computeAlignment(true, localHash, cur.cloudHash),
                     )
-                    Text(
-                        text = "同步于 $timeText",
-                        style = AppMonoText.Caption,
-                        color = AppColors.InkMuted,
+                }
+                withContext(Dispatchers.Main) {
+                    val msg = when {
+                        item.type.equals("Image", ignoreCase = true) && copiedImage && savedPath != null ->
+                            "已复制图片到剪贴板并保存到 $savedPath"
+                        item.type.equals("Image", ignoreCase = true) && copiedImage ->
+                            "已复制图片到本机剪贴板"
+                        savedPath != null ->
+                            "已保存到 $savedPath"
+                        else ->
+                            "已下载 $mediaName"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            }.onFailure { err ->
+                val errMsg = err.message ?: "下载失败"
+                storage.upsert(
+                    item.copy(
+                        syncState = ClipboardSyncState.SYNC_ERROR.name,
+                        lastError = errMsg,
+                    ),
+                )
+                _syncStatus.update {
+                    it.copy(
+                        phase = SyncOpPhase.ERROR,
+                        lastActionLabel = "下载媒体失败",
+                        lastError = errMsg,
                     )
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "下载失败: $errMsg", Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
-}
 
-@Composable
-private fun ClipboardHistoryEntityCard(
-    item: ClipboardHistoryEntity,
-    timeText: String,
-    onCardClick: () -> Unit,
-    onSyncActionClick: () -> Unit,
-) {
-    val state = item.stateEnum
-    val accentBarColor = when (state) {
-        ClipboardSyncState.SYNCED -> AppColors.EmeraldDot
-        ClipboardSyncState.LOCAL_ONLY -> AppColors.AmberDot
-        ClipboardSyncState.SERVER_ONLY -> AppColors.InkMuted.copy(alpha = 0.55f)
-        ClipboardSyncState.UPLOADING, ClipboardSyncState.DOWNLOADING -> AppColors.PrimaryAccent
-        ClipboardSyncState.SYNC_ERROR -> AppColors.ErrorDot
-    }
-
-    val isMedia = item.type != "Text"
-    val sizeLabel = if (item.type == "Text") {
-        "${item.size} 字符"
-    } else {
-        formatByteSize(item.size.toInt())
-    }
-
-    HairlineCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .alpha(
-                when {
-                    item.remoteExpired -> 0.72f
-                    state == ClipboardSyncState.SERVER_ONLY -> 0.88f
-                    else -> 1f
-                },
-            ),
-        cornerRadius = 15.dp,
-        borderColor = if (state == ClipboardSyncState.SYNC_ERROR) {
-            AppColors.ErrorDot.copy(alpha = 0.45f)
-        } else {
-            AppColors.Hairline
-        },
-        onClick = onCardClick,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-        ) {
-            // Left vertical sync status bar (inspired by official SyncClipboard)
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .fillMaxHeight()
-                    .background(accentBarColor),
-            )
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 13.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                // Top Meta Row: status pill + flags + timestamp
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        when (state) {
-                            ClipboardSyncState.SYNCED -> StatusPill(
-                                text = if (item.autoWritten) "已自动写入" else "已同步 · $sizeLabel",
-                                dotColor = AppColors.EmeraldDot,
-                                containerColor = AppColors.SecondaryContainer.copy(alpha = 0.75f),
-                                contentColor = AppColors.OnSecondaryContainer,
-                            )
-                            ClipboardSyncState.LOCAL_ONLY -> StatusPill(
-                                text = "仅本地 · 可上传",
-                                dotColor = AppColors.AmberDot,
-                                containerColor = AppColors.TertiaryContainer,
-                                contentColor = AppColors.OnTertiaryContainer,
-                            )
-                            ClipboardSyncState.SERVER_ONLY -> StatusPill(
-                                text = if (isMedia) "仅云端 · ${item.type}" else "仅云端 · 点击下载",
-                                dotColor = AppColors.InkMuted,
-                                containerColor = AppColors.SurfaceLow,
-                                contentColor = AppColors.InkSecondary,
-                            )
-                            ClipboardSyncState.UPLOADING -> StatusPill(
-                                text = "上传中…",
-                                dotColor = AppColors.PrimaryAccent,
-                                containerColor = AppColors.PrimaryTint,
-                                contentColor = AppColors.Primary,
-                            )
-                            ClipboardSyncState.DOWNLOADING -> StatusPill(
-                                text = "下载中…",
-                                dotColor = AppColors.PrimaryAccent,
-                                containerColor = AppColors.PrimaryTint,
-                                contentColor = AppColors.Primary,
-                            )
-                            ClipboardSyncState.SYNC_ERROR -> StatusPill(
-                                text = "同步失败",
-                                dotColor = AppColors.ErrorDot,
-                                containerColor = AppColors.ErrorContainer,
-                                contentColor = AppColors.OnErrorContainer,
-                            )
-                        }
-
-                        if (item.pinned) {
-                            Icon(
-                                imageVector = Icons.Rounded.PushPin,
-                                contentDescription = "置顶",
-                                tint = AppColors.Primary,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        if (item.starred) {
-                            Icon(
-                                imageVector = Icons.Rounded.Star,
-                                contentDescription = "收藏",
-                                tint = AppColors.AmberDot,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = timeText,
-                        style = AppMonoText.Caption,
-                        color = AppColors.InkMuted,
-                    )
-                }
-
-                // Optional Title from official SyncClipboard v3.3.6
-                if (!item.title.isNullOrBlank()) {
-                    Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AppColors.InkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                // Main content + trailing sync/retry action
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        val displayBody = when {
-                            isMedia -> item.fileName.ifBlank { item.previewText.ifBlank { "[${item.type}]" } }
-                            item.previewText.isNotBlank() -> item.previewText
-                            item.fullText != null -> ClipboardHistoryMerger.makePreview(item.fullText)
-                            else -> "sha256: ${(item.contentHash.ifBlank { item.signalHash }).take(12)}…"
-                        }
-
-                        if (isMedia) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(AppColors.SurfaceLow)
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (item.type.equals("Image", ignoreCase = true)) {
-                                        Icons.Rounded.Image
-                                    } else {
-                                        Icons.Rounded.Description
-                                    },
-                                    contentDescription = null,
-                                    tint = AppColors.InkSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = displayBody,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AppColors.InkPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(AppColors.SurfaceLow)
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                            ) {
-                                Text(
-                                    text = displayBody,
-                                    style = if (item.remoteExpired) {
-                                        AppMonoText.Code.copy(textDecoration = TextDecoration.LineThrough)
-                                    } else {
-                                        AppMonoText.Code
-                                    },
-                                    color = if (item.remoteExpired) AppColors.InkMuted else AppColors.InkPrimary,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        if (!item.lastError.isNullOrBlank()) {
-                            Text(
-                                text = item.lastError,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (state == ClipboardSyncState.SYNC_ERROR) {
-                                    AppColors.OnErrorContainer
-                                } else {
-                                    AppColors.OnTertiaryContainer
-                                },
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        } else {
-                            val hashShort = (item.contentHash.ifBlank { item.signalHash }).take(10)
-                            val hint = when (state) {
-                                ClipboardSyncState.SYNCED -> "点击复制 · #$hashShort"
-                                ClipboardSyncState.LOCAL_ONLY -> "点击复制，右侧上传至云端 · #$hashShort"
-                                ClipboardSyncState.SERVER_ONLY -> if (isMedia) "云端媒体记录 · #$hashShort" else "点击按需下载并复制 · #$hashShort"
-                                ClipboardSyncState.UPLOADING -> "正在同步到 SyncClipboard…"
-                                ClipboardSyncState.DOWNLOADING -> "正在校验下载完整内容…"
-                                ClipboardSyncState.SYNC_ERROR -> "点击右侧按钮重试 · #$hashShort"
-                            }
-                            Text(
-                                text = hint,
-                                style = AppMonoText.Caption,
-                                color = AppColors.InkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    // Trailing state-specific action button
-                    when (state) {
-                        ClipboardSyncState.UPLOADING,
-                        ClipboardSyncState.DOWNLOADING,
-                        -> {
-                            Box(
-                                modifier = Modifier.size(36.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = AppColors.Primary,
-                                )
-                            }
-                        }
-
-                        ClipboardSyncState.SYNC_ERROR -> {
-                            Surface(
-                                shape = CircleShape,
-                                color = AppColors.ErrorContainer,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onSyncActionClick),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "重试",
-                                        tint = AppColors.OnErrorContainer,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = "重试",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = AppColors.OnErrorContainer,
-                                    )
-                                }
-                            }
-                        }
-
-                        ClipboardSyncState.LOCAL_ONLY -> {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(AppColors.TertiaryContainer)
-                                    .clickable(onClick = onSyncActionClick),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudUpload,
-                                    contentDescription = "上传到云端",
-                                    tint = AppColors.OnTertiaryContainer,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-
-                        ClipboardSyncState.SERVER_ONLY -> {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(AppColors.PrimaryTint)
-                                    .clickable(onClick = onSyncActionClick),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudDownload,
-                                    contentDescription = "从云端下载",
-                                    tint = AppColors.Primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-
-                        ClipboardSyncState.SYNCED -> {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(AppColors.SurfaceLow)
-                                    .clickable(onClick = onSyncActionClick),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudUpload,
-                                    contentDescription = "推送为云端当前剪贴板",
-                                    tint = AppColors.Primary,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                            }
-                        }
-                    }
-                }
+    internal fun handleSaveMediaToPublic(context: Context, item: ClipboardHistoryEntity) {
+        val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+        if (localFile == null) {
+            downloadMediaRecordAndHandle(context, item)
+            return
+        }
+        val mediaName = item.fileName.ifBlank { localFile.name }
+        AppRuntime.appScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ClipboardMediaStore.saveToPublicStorage(
+                    context = context,
+                    sourceFile = localFile,
+                    fileName = mediaName,
+                    type = item.type,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                val msg = res.fold(
+                    onSuccess = { "已保存到 $it" },
+                    onFailure = { "保存失败: ${it.message}" },
+                )
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
-}
 
-internal fun buildPlainTextClipData(
-    label: String,
-    text: String,
-    maskPreview: Boolean,
-): ClipData {
-    val clip = ClipData.newPlainText(label, text)
-    if (maskPreview) {
-        val sensitiveKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ClipDescription.EXTRA_IS_SENSITIVE
-        } else {
-            "android.content.extra.IS_SENSITIVE"
+    internal fun handleShareMedia(context: Context, item: ClipboardHistoryEntity) {
+        val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+        if (localFile == null) {
+            downloadMediaRecordAndHandle(context, item)
+            return
         }
-        clip.description.extras = PersistableBundle().apply {
-            putBoolean(sensitiveKey, true)
+        if (!ClipboardMediaStore.shareMedia(context, localFile, item.type)) {
+            Toast.makeText(context, "无法打开系统分享", Toast.LENGTH_SHORT).show()
         }
     }
-    return clip
-}
-
-internal fun Context.writeSystemClipboardSilently(
-    text: String,
-    maskPreview: Boolean = true,
-): Boolean {
-    return try {
-        val clip = buildPlainTextClipData("SyncClipboard", text, maskPreview)
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-        true
-    } catch (_: RuntimeException) {
-        false
-    }
-}
-
-// Android can reject large Binder transactions even after the download succeeded.
-internal fun Context.copyRemoteText(
-    text: String,
-    success: String,
-    maskPreview: Boolean = true,
-): Boolean {
-    if (!writeSystemClipboardSilently(text, maskPreview)) {
-        Toast.makeText(this, "系统无法写入剪贴板，文本可能过长", Toast.LENGTH_LONG).show()
-        return false
-    }
-    Toast.makeText(this, success, Toast.LENGTH_SHORT).show()
-    return true
 }

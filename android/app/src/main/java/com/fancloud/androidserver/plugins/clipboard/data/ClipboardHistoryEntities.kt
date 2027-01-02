@@ -41,6 +41,8 @@ data class ClipboardHistoryEntity(
     val hasData: Boolean = false,
     val fileName: String = "",
     val size: Long = 0L,
+    val localFilePath: String? = null,
+    val transferDataHash: String? = null,
     val syncState: String = ClipboardSyncState.SERVER_ONLY.name,
     val lastError: String? = null,
     val starred: Boolean = false,
@@ -58,7 +60,7 @@ data class ClipboardHistoryEntity(
         get() = !profileId.startsWith("signal-")
 
     val isLocalReady: Boolean
-        get() = fullText != null
+        get() = if (type == "Text") fullText != null else !localFilePath.isNullOrBlank()
 }
 
 @Dao
@@ -96,7 +98,7 @@ interface ClipboardHistoryDao {
 
 @Database(
     entities = [ClipboardHistoryEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class ClipboardDatabase : RoomDatabase() {
