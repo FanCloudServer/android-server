@@ -12,41 +12,41 @@ import androidx.compose.ui.unit.sp
 
 /**
  * Color & Typography tokens derived from Stitch Design System:
- * "Precision Utility & Calm Technical Craft" (Project 10921851216532251316).
+ * "Modern Slate & Cobalt (Android Server v2)" (Project 4285250012337684831).
  */
 object AppColors {
-    val Canvas = Color(0xFFF5F7FA)
+    val Canvas = Color(0xFFF6F8FC)
     val SurfaceLowest = Color(0xFFFFFFFF)
     val SurfaceLow = Color(0xFFF1F5F9)
-    val SurfaceContainer = Color(0xFFE5EEFF)
-    val SurfaceContainerHigh = Color(0xFFDCE9FF)
+    val SurfaceContainer = Color(0xFFE9EEF7)
+    val SurfaceContainerHigh = Color(0xFFDDE5F2)
 
-    val Primary = Color(0xFF00685F)
-    val PrimaryAccent = Color(0xFF0D9488)
-    val PrimaryContainer = Color(0xFF008378)
-    val PrimaryTint = Color(0xFFE6FAF7)
-    val PrimaryBorder = Color(0xFF99E6DC)
+    val Primary = Color(0xFF2563EB)
+    val PrimaryAccent = Color(0xFF3B82F6)
+    val PrimaryContainer = Color(0xFF1D4ED8)
+    val PrimaryTint = Color(0xFFEFF6FF)
+    val PrimaryBorder = Color(0xFFBFDBFE)
 
-    val Secondary = Color(0xFF006C49)
+    val Secondary = Color(0xFF059669)
     val EmeraldDot = Color(0xFF10B981)
-    val SecondaryContainer = Color(0xFFD1FAE5)
-    val OnSecondaryContainer = Color(0xFF005236)
+    val SecondaryContainer = Color(0xFFECFDF5)
+    val OnSecondaryContainer = Color(0xFF047857)
 
-    val Tertiary = Color(0xFFB45309)
+    val Tertiary = Color(0xFFD97706)
     val AmberDot = Color(0xFFF59E0B)
-    val TertiaryContainer = Color(0xFFFEF3C7)
-    val OnTertiaryContainer = Color(0xFF78350F)
+    val TertiaryContainer = Color(0xFFFFFBEB)
+    val OnTertiaryContainer = Color(0xFF92400E)
 
-    val Error = Color(0xFFBA1A1A)
+    val Error = Color(0xFFDC2626)
     val ErrorDot = Color(0xFFEF4444)
-    val ErrorContainer = Color(0xFFFEE2E2)
-    val OnErrorContainer = Color(0xFF93000A)
+    val ErrorContainer = Color(0xFFFEF2F2)
+    val OnErrorContainer = Color(0xFF991B1B)
 
-    val InkPrimary = Color(0xFF0B1C30)
-    val InkSecondary = Color(0xFF3D4947)
+    val InkPrimary = Color(0xFF0F172A)
+    val InkSecondary = Color(0xFF475569)
     val InkMuted = Color(0xFF64748B)
     val Hairline = Color(0xFFE2E8F0)
-    val HairlineSubtle = Color(0xFFEEF2F6)
+    val HairlineSubtle = Color(0xFFF1F5F9)
 }
 
 object AppMonoText {
@@ -80,7 +80,7 @@ private val LightColors = lightColorScheme(
     primary = AppColors.Primary,
     onPrimary = Color.White,
     primaryContainer = AppColors.PrimaryContainer,
-    onPrimaryContainer = Color(0xFFF4FFFC),
+    onPrimaryContainer = Color(0xFFEFF6FF),
     secondary = AppColors.Secondary,
     onSecondary = Color.White,
     secondaryContainer = AppColors.SecondaryContainer,
