@@ -1,6 +1,7 @@
 package com.fancloud.androidserver.plugins.clipboard
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
@@ -163,13 +164,28 @@ object ClipboardMediaStore {
     }
 
     /**
-     * Writes an image file to the Android system clipboard as a content:// URI via FileProvider.
+     * Writes an image file to the Android system clipboard as a content:// URI via FileProvider
+     * with an explicit image/* MIME type so IMEs (WeChat Keyboard, Gboard, Sogou, etc.) surface
+     * it immediately as a one-tap image suggestion.
      */
-    fun copyImageToSystemClipboard(context: Context, file: File): Boolean {
+    fun copyImageToSystemClipboard(
+        context: Context,
+        file: File,
+        mimeType: String? = null,
+    ): Boolean {
         if (!file.exists()) return false
         return try {
             val uri = uriForFile(context, file)
-            val clip = ClipData.newUri(context.contentResolver, "SyncClipboard", uri)
+            val resolvedMime = mimeType
+                ?.substringBefore(';')
+                ?.trim()
+                ?.takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: context.contentResolver.getType(uri)?.takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: guessMimeType(file.name, "Image")
+            val clip = ClipData(
+                ClipDescription("SyncClipboard", arrayOf(resolvedMime)),
+                ClipData.Item(uri),
+            )
             context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
             true
         } catch (_: RuntimeException) {

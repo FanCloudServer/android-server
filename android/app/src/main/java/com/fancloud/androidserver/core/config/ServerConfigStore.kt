@@ -27,6 +27,8 @@ data class ServerConfig(
     val autoStartOnBoot: Boolean = true,
     val autoWriteClipboard: Boolean = false,
     val autoWriteMaxKb: Int = DEFAULT_AUTO_WRITE_MAX_KB,
+    val autoWriteImage: Boolean = false,
+    val autoWriteImageMaxMb: Int = DEFAULT_AUTO_WRITE_IMAGE_MAX_MB,
     val maskClipboardPreview: Boolean = true,
     val captureLocalOnForeground: Boolean = true,
 ) {
@@ -41,6 +43,9 @@ data class ServerConfig(
     fun normalizedSyncClipboardUrl(): String = syncClipboardUrl.trim().trimEnd('/')
 
     fun autoWriteLimitBytes(): Int = autoWriteMaxKb.coerceIn(MIN_AUTO_WRITE_KB, MAX_AUTO_WRITE_KB) * 1024
+
+    fun autoWriteImageLimitBytes(): Long =
+        autoWriteImageMaxMb.coerceIn(MIN_AUTO_WRITE_IMAGE_MB, MAX_AUTO_WRITE_IMAGE_MB).toLong() * 1024L * 1024L
 
     fun watchdogIntervalLabel(): String =
         if (watchdogIntervalMin <= 0) "已关闭" else "${watchdogIntervalMin} 分钟"
@@ -98,6 +103,10 @@ data class ServerConfig(
         const val MIN_AUTO_WRITE_KB = 1
         const val DEFAULT_AUTO_WRITE_MAX_KB = 256
         const val MAX_AUTO_WRITE_KB = 512
+
+        const val MIN_AUTO_WRITE_IMAGE_MB = 1
+        const val DEFAULT_AUTO_WRITE_IMAGE_MAX_MB = 10
+        const val MAX_AUTO_WRITE_IMAGE_MB = 20
 
         const val WATCHDOG_DISABLED = 0
         const val MIN_WATCHDOG_INTERVAL_MIN = 3
@@ -161,6 +170,11 @@ class ServerConfigStore(
                 "clip_auto_write_max_kb",
                 ServerConfig.DEFAULT_AUTO_WRITE_MAX_KB,
             ).coerceIn(ServerConfig.MIN_AUTO_WRITE_KB, ServerConfig.MAX_AUTO_WRITE_KB),
+            autoWriteImage = prefs.getBoolean("clip_auto_write_image", false),
+            autoWriteImageMaxMb = prefs.getInt(
+                "clip_auto_write_image_max_mb",
+                ServerConfig.DEFAULT_AUTO_WRITE_IMAGE_MAX_MB,
+            ).coerceIn(ServerConfig.MIN_AUTO_WRITE_IMAGE_MB, ServerConfig.MAX_AUTO_WRITE_IMAGE_MB),
             maskClipboardPreview = prefs.getBoolean("clip_mask_preview", true),
             captureLocalOnForeground = prefs.getBoolean("clip_capture_local", true),
         )
@@ -196,6 +210,10 @@ class ServerConfigStore(
                 ServerConfig.MIN_AUTO_WRITE_KB,
                 ServerConfig.MAX_AUTO_WRITE_KB,
             ),
+            autoWriteImageMaxMb = newConfig.autoWriteImageMaxMb.coerceIn(
+                ServerConfig.MIN_AUTO_WRITE_IMAGE_MB,
+                ServerConfig.MAX_AUTO_WRITE_IMAGE_MB,
+            ),
         )
         prefs.edit()
             .putString("ntfy_url", cleaned.ntfyUrl)
@@ -213,6 +231,8 @@ class ServerConfigStore(
             .putBoolean("auto_start_boot", cleaned.autoStartOnBoot)
             .putBoolean("clip_auto_write", cleaned.autoWriteClipboard)
             .putInt("clip_auto_write_max_kb", cleaned.autoWriteMaxKb)
+            .putBoolean("clip_auto_write_image", cleaned.autoWriteImage)
+            .putInt("clip_auto_write_image_max_mb", cleaned.autoWriteImageMaxMb)
             .putBoolean("clip_mask_preview", cleaned.maskClipboardPreview)
             .putBoolean("clip_capture_local", cleaned.captureLocalOnForeground)
             .apply()

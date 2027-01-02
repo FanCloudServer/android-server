@@ -382,9 +382,11 @@ fun cleanInputColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
     unfocusedLabelColor = AppColors.InkMuted,
 )
 
-fun formatByteSize(bytes: Int): String {
-    if (bytes <= 0) return "0 B"
-    if (bytes < 1024) return "$bytes B"
+fun formatByteSize(bytes: Int): String = formatByteSize(bytes.toLong())
+
+fun formatByteSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
     val mb = kb / 1024.0

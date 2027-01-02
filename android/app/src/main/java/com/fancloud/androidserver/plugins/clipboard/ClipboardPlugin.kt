@@ -54,6 +54,7 @@ data class ClipboardEntry(
     val remoteExpired: Boolean = false,
     val autoWritten: Boolean = false,
     val autoWriteSkippedReason: String? = null,
+    val sizeBytes: Long = 0L,
 )
 
 sealed class HistoryFetchOutcome {
@@ -67,8 +68,10 @@ sealed class AutoWriteDecision {
     data object NonText : AutoWriteDecision()
     data object SyncClipboardNotConfigured : AutoWriteDecision()
     data class ExceedsLimit(val actualBytes: Int, val limitBytes: Int) : AutoWriteDecision()
+    data class ImageExceedsLimit(val actualBytes: Long, val limitBytes: Long) : AutoWriteDecision()
     data class WriteInline(val text: String) : AutoWriteDecision()
     data object FetchAndWrite : AutoWriteDecision()
+    data object FetchAndWriteImage : AutoWriteDecision()
 }
 
 /**
@@ -97,6 +100,18 @@ fun evaluateAutoWriteDecision(
     entry: ClipboardEntry,
     config: ServerConfig,
 ): AutoWriteDecision {
+    if (entry.type == "Image") {
+        if (!config.autoWriteImage) return AutoWriteDecision.NonText
+        val imageLimitBytes = config.autoWriteImageLimitBytes()
+        if (entry.sizeBytes > imageLimitBytes) {
+            return AutoWriteDecision.ImageExceedsLimit(entry.sizeBytes, imageLimitBytes)
+        }
+        if (!config.isSyncClipboardConfigured()) {
+            return AutoWriteDecision.SyncClipboardNotConfigured
+        }
+        return AutoWriteDecision.FetchAndWriteImage
+    }
+
     if (!config.autoWriteClipboard) return AutoWriteDecision.Disabled
     if (entry.type != "Text") return AutoWriteDecision.NonText
 
@@ -146,6 +161,7 @@ class ClipboardPlugin(
 
     companion object {
         private const val AUTO_WRITE_TIMEOUT_MS = 3_500L
+        private const val AUTO_WRITE_IMAGE_TIMEOUT_MS = 20_000L
         private const val REMOTE_PAGE_SIZE = 50
     }
 
@@ -242,6 +258,7 @@ class ClipboardPlugin(
             textBytes = textBytes,
             fileName = fileName,
             tsSec = tsSec,
+            sizeBytes = reportedSize,
         )
 
         val entity = if (inlineResolved != null) {
@@ -307,9 +324,9 @@ class ClipboardPlugin(
         }
 
         performAutoWriteIfNeeded(context, entry, entity, config)
-        if (inlineResolved == null && config.isSyncClipboardConfigured() &&
-            (type != "Text" || !config.autoWriteClipboard)
-        ) {
+        val handledByAutoWrite = (type == "Text" && config.autoWriteClipboard) ||
+            (type == "Image" && config.autoWriteImage)
+        if (inlineResolved == null && config.isSyncClipboardConfigured() && !handledByAutoWrite) {
             AppRuntime.appScope.launch(Dispatchers.IO) {
                 resolveSignalMetadataInBackground(config, entity)
             }
@@ -400,6 +417,21 @@ class ClipboardPlugin(
                         lastError = "超过自动写入上限 (${config.autoWriteMaxKb} KB)，点击手动拉取",
                     ),
                 )
+            }
+
+            is AutoWriteDecision.ImageExceedsLimit -> {
+                storage.upsert(
+                    storedEntity.copy(
+                        lastError = "图片 ${formatByteSize(decision.actualBytes)} 超过自动写入上限 (${config.autoWriteImageMaxMb} MB)，点击手动下载",
+                    ),
+                )
+            }
+
+            AutoWriteDecision.FetchAndWriteImage -> {
+                val appCtx = context.applicationContext
+                AppRuntime.appScope.launch(Dispatchers.IO) {
+                    autoFetchAndWriteImage(appCtx, entry, storedEntity, config)
+                }
             }
 
             is AutoWriteDecision.WriteInline -> {
@@ -497,6 +529,160 @@ class ClipboardPlugin(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun autoFetchAndWriteImage(
+        context: Context,
+        entry: ClipboardEntry,
+        storedEntity: ClipboardHistoryEntity,
+        config: ServerConfig,
+    ) {
+        val limitBytes = config.autoWriteImageLimitBytes()
+        val snapshotResult = withTimeoutOrNull(AUTO_WRITE_IMAGE_TIMEOUT_MS) {
+            SyncClipboardClient.fetchCurrentSnapshot(config)
+        }
+        if (snapshotResult == null) {
+            storage.upsert(storedEntity.copy(lastError = "图片自动拉取超时，可点击手动下载"))
+            return
+        }
+        val snapshot = snapshotResult.getOrElse { err ->
+            storage.upsert(storedEntity.copy(lastError = "图片自动拉取失败: ${err.message}"))
+            return
+        }
+        if (!snapshot.type.equals("Image", ignoreCase = true) ||
+            !SyncClipboardProfile.isValidTransferFileName(snapshot.dataName)
+        ) {
+            storage.upsert(storedEntity.copy(remoteExpired = true))
+            return
+        }
+
+        val snapHash = snapshot.resolvedContentHash().orEmpty()
+        val snapText = snapshot.text.ifBlank { snapshot.dataName }
+        val bridgeSig = ClipboardLoopGuard.computeHash("Image", snapText, snapshot.dataName, snapHash)
+        val legacySig = ClipboardLoopGuard.computeHash("Image", snapText, snapshot.dataName)
+        val matches = entry.sha256.isBlank() ||
+            entry.sha256 == bridgeSig ||
+            entry.sha256 == legacySig ||
+            (storedEntity.contentHash.isNotBlank() && storedEntity.contentHash.equals(snapHash, ignoreCase = true))
+        if (!matches) {
+            storage.upsert(storedEntity.copy(remoteExpired = true))
+            return
+        }
+
+        val officialId = if (snapHash.isNotBlank()) {
+            SyncClipboardProfile.profileId("Image", snapHash)
+        } else {
+            storedEntity.profileId
+        }
+        val existingOfficial = storage.getById(officialId)
+        val safeFileName = snapshot.dataName
+        val nowMs = System.currentTimeMillis()
+        val baseUpgraded = (existingOfficial ?: storedEntity).copy(
+            profileId = officialId,
+            type = "Image",
+            contentHash = snapHash.ifBlank { storedEntity.contentHash },
+            signalHash = bridgeSig.ifBlank { entry.sha256 },
+            fileName = safeFileName,
+            previewText = safeFileName,
+            hasData = true,
+            size = snapshot.size ?: storedEntity.size,
+            transferDataHash = snapshot.transferDataHash ?: storedEntity.transferDataHash,
+            lastModifiedMs = nowMs,
+            lastAccessedMs = nowMs,
+            remoteExpired = false,
+        )
+
+        if (snapshot.size != null && snapshot.size > limitBytes) {
+            if (!storedEntity.isOfficialRecord && storedEntity.profileId != officialId) {
+                storage.deleteById(storedEntity.profileId)
+            }
+            storage.upsert(
+                baseUpgraded.copy(
+                    syncState = ClipboardSyncState.SERVER_ONLY.name,
+                    lastError = "图片 ${formatByteSize(snapshot.size)} 超过自动写入上限 (${config.autoWriteImageMaxMb} MB)，点击手动下载",
+                ),
+            )
+            return
+        }
+
+        val existingFile = baseUpgraded.localFilePath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+        var downloadedMime: String? = null
+        val localFile = if (existingFile != null) {
+            existingFile
+        } else {
+            val destFile = ClipboardMediaStore.destinationFile(context, officialId, safeFileName)
+            val downloadRes = withTimeoutOrNull(AUTO_WRITE_IMAGE_TIMEOUT_MS) {
+                SyncClipboardClient.downloadCurrentMedia(
+                    config = config,
+                    fileName = safeFileName,
+                    destFile = destFile,
+                    expectedTransferHash = snapshot.transferDataHash,
+                    expectedProfileHash = snapHash.takeIf { it.isNotBlank() },
+                    type = "Image",
+                )
+            }
+            if (downloadRes == null) {
+                storage.upsert(baseUpgraded.copy(lastError = "图片自动下载超时，可点击手动下载"))
+                return
+            }
+            val downloaded = downloadRes.getOrElse { err ->
+                storage.upsert(baseUpgraded.copy(lastError = "图片自动下载失败: ${err.message}"))
+                return
+            }
+            ClipboardMediaStore.trimCacheIfNeeded(context)
+            downloadedMime = downloaded.contentType
+            downloaded.file
+        }
+
+        val actualSize = localFile.length()
+        if (actualSize > limitBytes) {
+            if (!storedEntity.isOfficialRecord && storedEntity.profileId != officialId) {
+                storage.deleteById(storedEntity.profileId)
+            }
+            storage.upsert(
+                baseUpgraded.copy(
+                    localFilePath = localFile.absolutePath,
+                    size = actualSize,
+                    syncState = ClipboardSyncState.SYNCED.name,
+                    lastError = "图片 ${formatByteSize(actualSize)} 超过自动写入上限 (${config.autoWriteImageMaxMb} MB)，已缓存点击复制",
+                ),
+            )
+            return
+        }
+
+        val written = withContext(Dispatchers.Main) {
+            ClipboardMediaStore.copyImageToSystemClipboard(context, localFile, downloadedMime)
+        }
+        if (!storedEntity.isOfficialRecord && storedEntity.profileId != officialId) {
+            storage.deleteById(storedEntity.profileId)
+        }
+        storage.upsert(
+            baseUpgraded.copy(
+                localFilePath = localFile.absolutePath,
+                size = actualSize,
+                syncState = ClipboardSyncState.SYNCED.name,
+                autoWritten = written,
+                lastError = if (written) {
+                    null
+                } else {
+                    "后台写入图片被系统拦截，已缓存点击复制（或设剪贴板权限为始终允许）"
+                },
+            ),
+        )
+        if (written) {
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.SUCCESS,
+                    lastActionLabel = "已自动拉取图片并写入本机",
+                    lastSuccessAtMs = System.currentTimeMillis(),
+                    lastError = null,
+                    cloudType = "Image",
+                    cloudHash = snapHash.takeIf { h -> h.isNotBlank() } ?: it.cloudHash,
+                    localHash = snapHash.takeIf { h -> h.isNotBlank() } ?: it.localHash,
+                    alignment = AlignmentState.IN_SYNC,
+                )
             }
         }
     }

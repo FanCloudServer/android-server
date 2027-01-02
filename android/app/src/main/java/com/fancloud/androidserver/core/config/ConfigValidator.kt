@@ -88,6 +88,10 @@ object ConfigValidator {
             errors += "自动写入体积上限必须在 ${ServerConfig.MIN_AUTO_WRITE_KB} 到 ${ServerConfig.MAX_AUTO_WRITE_KB} KB 之间"
         }
 
+        if (config.autoWriteImageMaxMb !in ServerConfig.MIN_AUTO_WRITE_IMAGE_MB..ServerConfig.MAX_AUTO_WRITE_IMAGE_MB) {
+            errors += "自动写入图片上限必须在 ${ServerConfig.MIN_AUTO_WRITE_IMAGE_MB} 到 ${ServerConfig.MAX_AUTO_WRITE_IMAGE_MB} MB 之间"
+        }
+
         return ConfigValidationResult(errors)
     }
 
@@ -124,6 +128,9 @@ object ConfigValidator {
         }
         if (config.autoWriteMaxKb !in ServerConfig.MIN_AUTO_WRITE_KB..ServerConfig.MAX_AUTO_WRITE_KB) {
             errors += "自动写入体积上限必须在 ${ServerConfig.MIN_AUTO_WRITE_KB} 到 ${ServerConfig.MAX_AUTO_WRITE_KB} KB 之间"
+        }
+        if (config.autoWriteImageMaxMb !in ServerConfig.MIN_AUTO_WRITE_IMAGE_MB..ServerConfig.MAX_AUTO_WRITE_IMAGE_MB) {
+            errors += "自动写入图片上限必须在 ${ServerConfig.MIN_AUTO_WRITE_IMAGE_MB} 到 ${ServerConfig.MAX_AUTO_WRITE_IMAGE_MB} MB 之间"
         }
         return ConfigValidationResult(errors)
     }

@@ -755,6 +755,8 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
     var clipTopic by remember(saved) { mutableStateOf(saved.clipTopic) }
     var autoWrite by remember(saved) { mutableStateOf(saved.autoWriteClipboard) }
     var maxKbText by remember(saved) { mutableStateOf(saved.autoWriteMaxKb.toString()) }
+    var autoWriteImage by remember(saved) { mutableStateOf(saved.autoWriteImage) }
+    var maxImageMbText by remember(saved) { mutableStateOf(saved.autoWriteImageMaxMb.toString()) }
     var maskPreview by remember(saved) { mutableStateOf(saved.maskClipboardPreview) }
     var captureLocal by remember(saved) { mutableStateOf(saved.captureLocalOnForeground) }
     var showPass by remember { mutableStateOf(false) }
@@ -765,6 +767,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
     var testError by remember { mutableStateOf<String?>(null) }
 
     val kbPresets = listOf(64, 128, 256, 512)
+    val imageMbPresets = listOf(2, 5, 10, 20)
 
     SettingsSubPageContainer(
         title = "剪贴板同步配置",
@@ -992,6 +995,75 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
+                            text = "自动写入图片到本机剪贴板",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AppColors.InkPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "电脑复制图片后后台自动下载并写入剪贴板，输入法候选栏可直接点击发图",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.InkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = autoWriteImage,
+                        onCheckedChange = { autoWriteImage = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AppColors.Primary,
+                        ),
+                    )
+                }
+
+                if (autoWriteImage) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "图片自动写入上限（超过此大小仅记录，需手动点击下载）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AppColors.InkSecondary,
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(imageMbPresets) { mb ->
+                                val active = maxImageMbText == mb.toString()
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (active) AppColors.Primary else AppColors.SurfaceLow,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { maxImageMbText = mb.toString() },
+                                ) {
+                                    Text(
+                                        text = if (mb == ServerConfig.DEFAULT_AUTO_WRITE_IMAGE_MAX_MB) "${mb} MB (推荐)" else "${mb} MB",
+                                        style = AppMonoText.Caption,
+                                        color = if (active) Color.White else AppColors.InkPrimary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = maxImageMbText,
+                            onValueChange = { maxImageMbText = it.filter(Char::isDigit) },
+                            label = { Text("自定义图片上限（1 ~ 20 MB）") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = cleanInputColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
                             text = "进入剪贴板页时自动收录本机内容",
                             style = MaterialTheme.typography.titleSmall,
                             color = AppColors.InkPrimary,
@@ -1100,6 +1172,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
 
         PrimarySaveButton(label = "保存剪贴板配置") {
             val parsedMaxKb = maxKbText.toIntOrNull() ?: -1
+            val parsedMaxImageMb = maxImageMbText.toIntOrNull() ?: -1
             val candidate = saved.copy(
                 syncClipboardUrl = scUrl,
                 syncClipboardUser = scUser,
@@ -1107,6 +1180,8 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 clipTopic = clipTopic,
                 autoWriteClipboard = autoWrite,
                 autoWriteMaxKb = parsedMaxKb,
+                autoWriteImage = autoWriteImage,
+                autoWriteImageMaxMb = parsedMaxImageMb,
                 maskClipboardPreview = maskPreview,
                 captureLocalOnForeground = captureLocal,
             )

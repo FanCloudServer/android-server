@@ -114,5 +114,47 @@ class ClipboardSafetyTest {
         assertFalse(ConfigValidator.validate(base.copy(autoWriteMaxKb = 0)).isValid)
         assertFalse(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteMaxKb = 1024)).isValid)
         assertTrue(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteMaxKb = 256)).isValid)
+
+        assertFalse(ConfigValidator.validate(base.copy(autoWriteImageMaxMb = 0)).isValid)
+        assertFalse(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteImageMaxMb = 50)).isValid)
+        assertTrue(ConfigValidator.validateSyncClipboardSection(base.copy(autoWriteImageMaxMb = 10)).isValid)
+    }
+
+    @Test
+    fun evaluateAutoWriteHandlesImageToggleSizeCapAndConfig() {
+        val cfg = ServerConfig(
+            syncClipboardUrl = "https://clip.example.com",
+            syncClipboardUser = "alice",
+            syncClipboardPass = "secret",
+            autoWriteClipboard = false,
+            autoWriteImage = true,
+            autoWriteImageMaxMb = 5,
+        )
+        val imageEntry = ClipboardEntry(
+            sha256 = "img-hash",
+            type = "Image",
+            resolvedText = null,
+            truncated = false,
+            textBytes = 0,
+            fileName = "shot.png",
+            tsSec = 1L,
+            sizeBytes = 2L * 1024 * 1024,
+        )
+
+        assertEquals(AutoWriteDecision.FetchAndWriteImage, evaluateAutoWriteDecision(imageEntry, cfg))
+        assertEquals(AutoWriteDecision.NonText, evaluateAutoWriteDecision(imageEntry, cfg.copy(autoWriteImage = false)))
+        assertEquals(
+            AutoWriteDecision.SyncClipboardNotConfigured,
+            evaluateAutoWriteDecision(imageEntry, cfg.copy(syncClipboardUrl = "")),
+        )
+        assertEquals(
+            AutoWriteDecision.ImageExceedsLimit(8L * 1024 * 1024, 5L * 1024 * 1024),
+            evaluateAutoWriteDecision(imageEntry.copy(sizeBytes = 8L * 1024 * 1024), cfg),
+        )
+        // Unknown size from privacy signal (sizeBytes == 0) proceeds to snapshot check
+        assertEquals(
+            AutoWriteDecision.FetchAndWriteImage,
+            evaluateAutoWriteDecision(imageEntry.copy(sizeBytes = 0L), cfg),
+        )
     }
 }
