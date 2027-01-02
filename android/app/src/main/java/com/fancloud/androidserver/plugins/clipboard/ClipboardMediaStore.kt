@@ -165,7 +165,7 @@ object ClipboardMediaStore {
 
     /**
      * Writes an image file to the Android system clipboard as a content:// URI via FileProvider
-     * with an explicit image/* MIME type so IMEs (WeChat Keyboard, Gboard, Sogou, etc.) surface
+     * with an explicit image MIME type so IMEs (WeChat Keyboard, Gboard, Sogou, etc.) surface
      * it immediately as a one-tap image suggestion.
      */
     fun copyImageToSystemClipboard(
