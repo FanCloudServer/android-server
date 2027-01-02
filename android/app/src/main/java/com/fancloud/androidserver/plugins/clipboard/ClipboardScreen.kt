@@ -141,7 +141,9 @@ internal fun ClipboardPluginScreen(plugin: ClipboardPlugin) {
         plugin.inspectLocalClipboardOnForeground(context)
         if (config.isSyncClipboardConfigured() && !plugin.initialRemoteSyncAttempted) {
             plugin.initialRemoteSyncAttempted = true
-            plugin.syncCloudHistory(page = 1, checkCapabilities = true)
+            AppRuntime.appScope.launch {
+                plugin.syncCloudHistory(page = 1, checkCapabilities = true)
+            }
         }
     }
 
