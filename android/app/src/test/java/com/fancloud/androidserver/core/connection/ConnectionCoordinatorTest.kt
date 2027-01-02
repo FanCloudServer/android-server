@@ -239,7 +239,7 @@ class ConnectionCoordinatorTest {
         assertEquals(AlertCheckpoint(now - 300), AlertCheckpoint.restore(0, null, "uncached", now))
         assertEquals(
             AlertCheckpoint(now, listOf("first", "second")),
-            AlertCheckpoint(now, listOf("first", "second")),
+            AlertCheckpoint.restore(now, """["first","second"]""", null, now),
         )
     }
 
