@@ -1,21 +1,27 @@
 package com.fancloud.androidserver.core.connection
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.fancloud.androidserver.AndroidServerApp
 import com.fancloud.androidserver.MainActivity
 import com.fancloud.androidserver.R
@@ -39,9 +45,13 @@ class UnifiedPushService : Service() {
         const val ACTION_START = "com.fancloud.androidserver.action.START"
         const val ACTION_RECONNECT = "com.fancloud.androidserver.action.RECONNECT"
         const val ACTION_REFRESH_NOTIF = "com.fancloud.androidserver.action.REFRESH_NOTIF"
+        const val ACTION_WATCHDOG = "com.fancloud.androidserver.action.WATCHDOG"
 
         private const val STATUS_CHANNEL_ID = "ch_unified_service_status"
         private const val STATUS_NOTIF_ID = 1001
+        private const val WATCHDOG_REQ_CODE = 1002
+        private const val WATCHDOG_INTERVAL_MS = 5 * 60_000L
+        private const val LINK_CHANGE_DEBOUNCE_MS = 5_000L
         private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
 
         private val _status = MutableStateFlow(ConnectionStatus())
@@ -64,8 +74,15 @@ class UnifiedPushService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var coordinator: ConnectionCoordinator
+    private lateinit var powerManager: PowerManager
     private lateinit var wakeLock: PowerManager.WakeLock
+    private lateinit var alarmManager: AlarmManager
     private lateinit var connectivityManager: ConnectivityManager
+
+    @Volatile
+    private var lastLinkSignature: String? = null
+    @Volatile
+    private var lastLinkReconnectElapsedMs: Long = 0L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -75,14 +92,48 @@ class UnifiedPushService : Service() {
         override fun onLost(network: Network) {
             coordinator.onNetworkLost(network.networkHandle)
         }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val sig = "${linkProperties.interfaceName}|${linkProperties.dnsServers.joinToString(",")}"
+            val prev = lastLinkSignature
+            lastLinkSignature = sig
+            if (prev != null && prev != sig) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLinkReconnectElapsedMs >= LINK_CHANGE_DEBOUNCE_MS) {
+                    lastLinkReconnectElapsedMs = now
+                    acquireShortWakeLock(6_000L)
+                    coordinator.reconnect()
+                }
+            }
+        }
+    }
+
+    private val systemWakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    if (!powerManager.isDeviceIdleMode) {
+                        acquireShortWakeLock(6_000L)
+                        coordinator.verifyConnectionLiveness("doze_exit")
+                    }
+                }
+
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT,
+                -> {
+                    coordinator.verifyConnectionLiveness("screen_wake")
+                }
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         createStatusChannel()
 
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::MsgLock").apply {
+        powerManager = getSystemService(PowerManager::class.java)
+        alarmManager = getSystemService(AlarmManager::class.java)
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::MsgLock").apply {
             setReferenceCounted(false)
         }
 
@@ -108,7 +159,7 @@ class UnifiedPushService : Service() {
                 }
             },
             messageHandler = { parsed ->
-                wakeLock.acquire(4_000L)
+                acquireShortWakeLock(4_000L)
                 try {
                     app.pluginRegistry.dispatch(applicationContext, parsed, app.configStore.current)
                 } finally {
@@ -119,6 +170,7 @@ class UnifiedPushService : Service() {
                 _status.value = next
                 updateNotificationOnly()
             },
+            clockMs = { SystemClock.elapsedRealtime() },
         )
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
@@ -126,6 +178,44 @@ class UnifiedPushService : Service() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         connectivityManager.registerNetworkCallback(req, networkCallback)
+
+        val wakeFilter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(this, systemWakeReceiver, wakeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun acquireShortWakeLock(timeoutMs: Long) {
+        runCatching { wakeLock.acquire(timeoutMs) }
+    }
+
+    private fun watchdogPendingIntent(): PendingIntent {
+        val intent = Intent(this, UnifiedPushService::class.java).apply {
+            action = ACTION_WATCHDOG
+        }
+        return PendingIntent.getForegroundService(
+            this,
+            WATCHDOG_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun scheduleNextWatchdog() {
+        val triggerAt = SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS
+        runCatching {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAt,
+                watchdogPendingIntent(),
+            )
+        }
+    }
+
+    private fun cancelWatchdog() {
+        runCatching { alarmManager.cancel(watchdogPendingIntent()) }
     }
 
     private fun createOkHttpFactory(): PushWebSocketFactory =
@@ -154,10 +244,12 @@ class UnifiedPushService : Service() {
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    acquireShortWakeLock(5_000L)
                     callbacks.onClosed(code, reason)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    acquireShortWakeLock(5_000L)
                     callbacks.onFailure(t.message ?: "unknown")
                 }
             })
@@ -175,10 +267,18 @@ class UnifiedPushService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForeground()
+        scheduleNextWatchdog()
 
         when (intent?.action) {
             ACTION_REFRESH_NOTIF -> updateNotificationOnly()
-            ACTION_RECONNECT -> coordinator.reconnect()
+            ACTION_RECONNECT -> {
+                acquireShortWakeLock(6_000L)
+                coordinator.reconnect()
+            }
+            ACTION_WATCHDOG -> {
+                acquireShortWakeLock(8_000L)
+                coordinator.verifyConnectionLiveness("doze_watchdog")
+            }
             else -> coordinator.start()
         }
         return START_STICKY
@@ -250,7 +350,10 @@ class UnifiedPushService : Service() {
     }
 
     override fun onDestroy() {
+        cancelWatchdog()
+        runCatching { unregisterReceiver(systemWakeReceiver) }
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+        if (wakeLock.isHeld) runCatching { wakeLock.release() }
         coordinator.shutdown()
         serviceScope.cancel()
         super.onDestroy()

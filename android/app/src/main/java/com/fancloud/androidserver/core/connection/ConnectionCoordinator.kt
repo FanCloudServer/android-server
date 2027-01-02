@@ -57,6 +57,8 @@ fun interface PushWebSocketFactory {
  *   [activeGeneration] counter so stale callbacks from closed sockets are always ignored.
  * - Frames are processed in arrival order. Only successfully handled alerts
  *   advance the replay timestamp. Clipboard events are never replay cursors.
+ * - Tracks hardware monotonic [clockMs] activity so Doze/lock-screen watchdogs can detect
+ *   half-open zombie sockets and resume frozen retry backoffs immediately.
  */
 class ConnectionCoordinator(
     private val scope: CoroutineScope,
@@ -67,6 +69,7 @@ class ConnectionCoordinator(
     private val onStatusUpdated: (ConnectionStatus) -> Unit = {},
     private val initialBackoffMs: Long = 2_000L,
     private val maxBackoffMs: Long = 60_000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private data class QueuedFrame(
         val plan: ConnectionPlan,
@@ -82,6 +85,9 @@ class ConnectionCoordinator(
 
     @Volatile
     private var activeGeneration: Long = 0L
+    @Volatile
+    private var lastActivityMs: Long = 0L
+    private var activeKeepaliveSec: Long = 75L
     private var activeSocket: PushWebSocket? = null
     private var activeScopeFingerprint: String? = null
     private var isConnecting = false
@@ -151,6 +157,60 @@ class ConnectionCoordinator(
                 isConnecting = false
                 isConnected = false
                 connectLocked(resetBackoff = true)
+            }
+        }
+    }
+
+    /**
+     * Called by the Doze AlarmManager watchdog, screen-on/Doze-exit receiver, or link change
+     * observer. Uses monotonic [clockMs] to detect zombie sockets whose JVM timers were frozen
+     * while the CPU slept, or to immediately resume a backoff timer paused during Doze.
+     */
+    fun verifyConnectionLiveness(reason: String = "watchdog") {
+        scope.launch {
+            stateMutex.withLock {
+                if (networkTrackingStarted && activeNetworks.isEmpty()) return@withLock
+                val now = clockMs()
+                val idleMs = if (lastActivityMs > 0L) (now - lastActivityMs).coerceAtLeast(0L) else 0L
+
+                when {
+                    !isConnected && !isConnecting -> {
+                        retryJob?.cancel()
+                        retryJob = null
+                        connectLocked(resetBackoff = false)
+                    }
+
+                    isConnecting && idleMs >= 30_000L -> {
+                        retryJob?.cancel()
+                        retryJob = null
+                        activeGeneration++
+                        activeSocket?.cancel()
+                        activeSocket = null
+                        isConnecting = false
+                        isConnected = false
+                        reconnectCount++
+                        connectLocked(resetBackoff = false)
+                    }
+
+                    isConnected -> {
+                        val staleThresholdMs = maxOf(activeKeepaliveSec * 2_500L, 120_000L)
+                        if (idleMs >= staleThresholdMs) {
+                            retryJob?.cancel()
+                            retryJob = null
+                            activeGeneration++
+                            activeSocket?.cancel()
+                            activeSocket = null
+                            isConnecting = false
+                            isConnected = false
+                            reconnectCount++
+                            updateStatusLocked(
+                                connected = false,
+                                detail = "心跳超时（$reason），正在重连...",
+                            )
+                            connectLocked(resetBackoff = true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -232,6 +292,8 @@ class ConnectionCoordinator(
 
         val gen = ++activeGeneration
         activeScopeFingerprint = plan.scopeFingerprint
+        activeKeepaliveSec = plan.keepaliveSec.coerceAtLeast(30L)
+        lastActivityMs = clockMs()
         isConnecting = true
         isConnected = false
 
@@ -255,6 +317,7 @@ class ConnectionCoordinator(
                             createdSocket?.close(1000, "Stale generation")
                             return@withLock
                         }
+                        lastActivityMs = clockMs()
                         isConnecting = false
                         isConnected = true
                         backoffMs = initialBackoffMs
@@ -270,6 +333,7 @@ class ConnectionCoordinator(
             override fun onMessage(text: String) {
                 // OkHttp delivers frames serially. Launching a coroutine per frame can reorder them.
                 if (gen != activeGeneration) return
+                lastActivityMs = clockMs()
                 messageChannel.trySend(QueuedFrame(plan, gen, text))
             }
 

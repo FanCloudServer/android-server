@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -241,5 +242,82 @@ class ConnectionCoordinatorTest {
             AlertCheckpoint(now, listOf("first", "second")),
             AlertCheckpoint.restore(now, """["first","second"]""", null, now),
         )
+    }
+
+    @Test
+    fun verifyConnectionLivenessReconnectsStaleZombieSocketAndKeepsFreshOne() = runTest {
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val sockets = mutableListOf<FakeWebSocket>()
+        var fakeClockMs = 10_000L
+
+        val coordinator = ConnectionCoordinator(
+            scope = owner,
+            wsFactory = { url, _, _, cb -> FakeWebSocket(url, cb).also { sockets += it } },
+            checkpointStore = InMemoryCheckpointStore(),
+            planProvider = { samplePlan() },
+            messageHandler = { true },
+            clockMs = { fakeClockMs },
+        )
+
+        try {
+            coordinator.start()
+            advanceUntilIdle()
+            val ws1 = sockets.single()
+            ws1.callbacks.onOpen()
+            advanceUntilIdle()
+
+            // Fresh keepalive frame arrives at +60s -> watchdog at +100s must NOT reconnect
+            fakeClockMs += 60_000L
+            ws1.callbacks.onMessage("""{"event":"keepalive","time":1798765900}""")
+            advanceUntilIdle()
+
+            fakeClockMs += 40_000L
+            coordinator.verifyConnectionLiveness("doze_watchdog")
+            advanceUntilIdle()
+            assertEquals(1, sockets.size)
+            assertFalse(ws1.cancelled)
+
+            // No frames for 200s (> 75s * 2.5 = 187.5s) -> zombie detected, forces reconnect
+            fakeClockMs += 200_000L
+            coordinator.verifyConnectionLiveness("doze_watchdog")
+            advanceUntilIdle()
+            assertTrue(ws1.cancelled)
+            assertEquals(2, sockets.size)
+            assertEquals(1, coordinator.status.value.reconnectCount)
+        } finally {
+            coordinator.shutdown()
+            owner.cancel()
+        }
+    }
+
+    @Test
+    fun verifyConnectionLivenessResumesFrozenRetryBackoffImmediately() = runTest {
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val sockets = mutableListOf<FakeWebSocket>()
+        val coordinator = ConnectionCoordinator(
+            scope = owner,
+            wsFactory = { url, _, _, cb -> FakeWebSocket(url, cb).also { sockets += it } },
+            checkpointStore = InMemoryCheckpointStore(),
+            planProvider = { samplePlan() },
+            messageHandler = { true },
+            initialBackoffMs = 60_000L,
+        )
+
+        try {
+            coordinator.start()
+            runCurrent()
+            sockets.single().callbacks.onFailure("network dropped in doze")
+            runCurrent()
+            assertFalse(coordinator.status.value.connected)
+            assertEquals(1, sockets.size)
+
+            // Watchdog fires before the 60s coroutine delay expires -> connects immediately
+            coordinator.verifyConnectionLiveness("doze_exit")
+            runCurrent()
+            assertEquals(2, sockets.size)
+        } finally {
+            coordinator.shutdown()
+            owner.cancel()
+        }
     }
 }
