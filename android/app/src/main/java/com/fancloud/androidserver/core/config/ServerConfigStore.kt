@@ -29,6 +29,7 @@ data class ServerConfig(
     val autoWriteMaxKb: Int = DEFAULT_AUTO_WRITE_MAX_KB,
     val autoWriteImage: Boolean = false,
     val autoWriteImageMaxMb: Int = DEFAULT_AUTO_WRITE_IMAGE_MAX_MB,
+    val autoWriteOnlyWhenUnlocked: Boolean = false,
     val maskClipboardPreview: Boolean = true,
     val captureLocalOnForeground: Boolean = true,
 ) {
@@ -175,6 +176,7 @@ class ServerConfigStore(
                 "clip_auto_write_image_max_mb",
                 ServerConfig.DEFAULT_AUTO_WRITE_IMAGE_MAX_MB,
             ).coerceIn(ServerConfig.MIN_AUTO_WRITE_IMAGE_MB, ServerConfig.MAX_AUTO_WRITE_IMAGE_MB),
+            autoWriteOnlyWhenUnlocked = prefs.getBoolean("clip_auto_write_only_unlocked", false),
             maskClipboardPreview = prefs.getBoolean("clip_mask_preview", true),
             captureLocalOnForeground = prefs.getBoolean("clip_capture_local", true),
         )
@@ -233,6 +235,7 @@ class ServerConfigStore(
             .putInt("clip_auto_write_max_kb", cleaned.autoWriteMaxKb)
             .putBoolean("clip_auto_write_image", cleaned.autoWriteImage)
             .putInt("clip_auto_write_image_max_mb", cleaned.autoWriteImageMaxMb)
+            .putBoolean("clip_auto_write_only_unlocked", cleaned.autoWriteOnlyWhenUnlocked)
             .putBoolean("clip_mask_preview", cleaned.maskClipboardPreview)
             .putBoolean("clip_capture_local", cleaned.captureLocalOnForeground)
             .apply()

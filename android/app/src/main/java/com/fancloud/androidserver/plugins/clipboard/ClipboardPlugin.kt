@@ -1,10 +1,12 @@
 package com.fancloud.androidserver.plugins.clipboard
 
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
 import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -42,6 +44,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ClipboardEntry(
     val sha256: String,
@@ -67,6 +70,7 @@ sealed class AutoWriteDecision {
     data object Disabled : AutoWriteDecision()
     data object NonText : AutoWriteDecision()
     data object SyncClipboardNotConfigured : AutoWriteDecision()
+    data object DeferredUntilUnlock : AutoWriteDecision()
     data class ExceedsLimit(val actualBytes: Int, val limitBytes: Int) : AutoWriteDecision()
     data class ImageExceedsLimit(val actualBytes: Long, val limitBytes: Long) : AutoWriteDecision()
     data class WriteInline(val text: String) : AutoWriteDecision()
@@ -99,6 +103,7 @@ fun verifyHistoryFetch(
 fun evaluateAutoWriteDecision(
     entry: ClipboardEntry,
     config: ServerConfig,
+    deviceUnlocked: Boolean = true,
 ): AutoWriteDecision {
     if (entry.type == "Image") {
         if (!config.autoWriteImage) return AutoWriteDecision.NonText
@@ -108,6 +113,9 @@ fun evaluateAutoWriteDecision(
         }
         if (!config.isSyncClipboardConfigured()) {
             return AutoWriteDecision.SyncClipboardNotConfigured
+        }
+        if (config.autoWriteOnlyWhenUnlocked && !deviceUnlocked) {
+            return AutoWriteDecision.DeferredUntilUnlock
         }
         return AutoWriteDecision.FetchAndWriteImage
     }
@@ -119,10 +127,10 @@ fun evaluateAutoWriteDecision(
     val inline = entry.resolvedText
     if (!inline.isNullOrEmpty()) {
         val inlineBytes = inline.toByteArray(Charsets.UTF_8).size
-        return if (inlineBytes > limitBytes) {
-            AutoWriteDecision.ExceedsLimit(inlineBytes, limitBytes)
-        } else {
-            AutoWriteDecision.WriteInline(inline)
+        return when {
+            inlineBytes > limitBytes -> AutoWriteDecision.ExceedsLimit(inlineBytes, limitBytes)
+            config.autoWriteOnlyWhenUnlocked && !deviceUnlocked -> AutoWriteDecision.DeferredUntilUnlock
+            else -> AutoWriteDecision.WriteInline(inline)
         }
     }
 
@@ -131,6 +139,9 @@ fun evaluateAutoWriteDecision(
     }
     if (!config.isSyncClipboardConfigured()) {
         return AutoWriteDecision.SyncClipboardNotConfigured
+    }
+    if (config.autoWriteOnlyWhenUnlocked && !deviceUnlocked) {
+        return AutoWriteDecision.DeferredUntilUnlock
     }
     return AutoWriteDecision.FetchAndWrite
 }
@@ -192,6 +203,18 @@ class ClipboardPlugin(
 
     @Volatile
     internal var initialRemoteSyncAttempted = false
+
+    private val pendingUnlockSync = AtomicBoolean(false)
+    private val unlockSyncInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var lastDeferredEntityId: String? = null
+
+    private fun isDeviceUnlockedAndInteractive(context: Context): Boolean = runCatching {
+        val pm = context.getSystemService(PowerManager::class.java)
+        val km = context.getSystemService(KeyguardManager::class.java)
+        pm.isInteractive && !km.isKeyguardLocked
+    }.getOrDefault(true)
 
     init {
         AppRuntime.appScope.launch {
@@ -323,10 +346,12 @@ class ClipboardPlugin(
             )
         }
 
-        performAutoWriteIfNeeded(context, entry, entity, config)
+        val deviceUnlocked = isDeviceUnlockedAndInteractive(context)
+        performAutoWriteIfNeeded(context, entry, entity, config, deviceUnlocked)
+        val deferredByLock = config.autoWriteOnlyWhenUnlocked && !deviceUnlocked
         val handledByAutoWrite = (type == "Text" && config.autoWriteClipboard) ||
             (type == "Image" && config.autoWriteImage)
-        if (inlineResolved == null && config.isSyncClipboardConfigured() && !handledByAutoWrite) {
+        if (inlineResolved == null && config.isSyncClipboardConfigured() && !handledByAutoWrite && !deferredByLock) {
             AppRuntime.appScope.launch(Dispatchers.IO) {
                 resolveSignalMetadataInBackground(config, entity)
             }
@@ -404,12 +429,23 @@ class ClipboardPlugin(
         entry: ClipboardEntry,
         storedEntity: ClipboardHistoryEntity,
         config: ServerConfig,
+        deviceUnlocked: Boolean,
     ) {
-        when (val decision = evaluateAutoWriteDecision(entry, config)) {
+        when (val decision = evaluateAutoWriteDecision(entry, config, deviceUnlocked)) {
             AutoWriteDecision.Disabled,
             AutoWriteDecision.NonText,
             AutoWriteDecision.SyncClipboardNotConfigured,
             -> return
+
+            AutoWriteDecision.DeferredUntilUnlock -> {
+                pendingUnlockSync.set(true)
+                lastDeferredEntityId = storedEntity.profileId
+                storage.upsert(
+                    storedEntity.copy(
+                        lastError = "锁屏中，解锁后自动拉取最新内容并写入",
+                    ),
+                )
+            }
 
             is AutoWriteDecision.ExceedsLimit -> {
                 storage.upsert(
@@ -687,8 +723,151 @@ class ClipboardPlugin(
         }
     }
 
+    /**
+     * Called when the user unlocks the screen (ACTION_USER_PRESENT / unlocked ACTION_SCREEN_ON).
+     * Coalesces any clipboard updates received while locked into a single latest-snapshot sync.
+     */
+    fun onDeviceUnlocked(context: Context) {
+        val cfg = configStore.current
+        if (!cfg.isSyncClipboardConfigured() || (!cfg.autoWriteClipboard && !cfg.autoWriteImage)) {
+            pendingUnlockSync.set(false)
+            lastDeferredEntityId = null
+            return
+        }
+        if (!pendingUnlockSync.compareAndSet(true, false)) return
+        if (!unlockSyncInFlight.compareAndSet(false, true)) {
+            pendingUnlockSync.set(true)
+            return
+        }
+
+        val appCtx = context.applicationContext
+        val deferredId = lastDeferredEntityId
+        lastDeferredEntityId = null
+
+        AppRuntime.appScope.launch(Dispatchers.IO) {
+            try {
+                syncLatestAfterUnlock(appCtx, cfg, deferredId)
+            } finally {
+                unlockSyncInFlight.set(false)
+            }
+        }
+    }
+
+    private suspend fun syncLatestAfterUnlock(
+        context: Context,
+        config: ServerConfig,
+        deferredEntityId: String?,
+    ) {
+        val snapshot = withTimeoutOrNull(AUTO_WRITE_IMAGE_TIMEOUT_MS) {
+            SyncClipboardClient.fetchCurrentSnapshot(config)
+        }?.getOrNull() ?: return
+
+        val snapHash = snapshot.resolvedContentHash().orEmpty()
+        if (snapHash.isNotBlank() && _syncStatus.value.localHash?.equals(snapHash, ignoreCase = true) == true) {
+            if (deferredEntityId != null) {
+                storage.getById(deferredEntityId)?.let { old ->
+                    if (!old.isOfficialRecord) storage.deleteById(old.profileId)
+                }
+            }
+            return
+        }
+
+        val deferredEntity = deferredEntityId?.let { storage.getById(it) }
+        val nowMs = System.currentTimeMillis()
+        when (snapshot.type) {
+            "Text" -> {
+                if (!config.autoWriteClipboard) return
+                val profile = withTimeoutOrNull(AUTO_WRITE_TIMEOUT_MS) {
+                    SyncClipboardClient.fetchLatest(config)
+                }?.getOrNull() ?: return
+                if (profile.type != "Text") return
+
+                val fullText = profile.clipboard
+                val contentHash = profile.resolvedContentHash()
+                val officialId = SyncClipboardProfile.profileId("Text", contentHash)
+                val existingOfficial = storage.getById(officialId)
+                val signalHash = profile.signalHash
+
+                if (deferredEntity != null && !deferredEntity.isOfficialRecord && deferredEntity.profileId != officialId) {
+                    storage.deleteById(deferredEntity.profileId)
+                }
+
+                if (exceedsAutoWriteLimit(fullText, config.autoWriteMaxKb)) {
+                    val actualBytes = fullText.toByteArray(Charsets.UTF_8).size
+                    storage.upsert(
+                        ClipboardHistoryMerger.buildLocalTextEntity(
+                            text = fullText,
+                            state = ClipboardSyncState.SYNCED,
+                            nowMs = nowMs,
+                            existing = existingOfficial,
+                            errorMessage = "文本 ${formatByteSize(actualBytes)} 超过自动写入上限 (${config.autoWriteMaxKb} KB)，已缓存点击复制",
+                        ).copy(signalHash = signalHash),
+                    )
+                    return
+                }
+
+                val written = withContext(Dispatchers.Main) {
+                    context.writeSystemClipboardSilently(
+                        text = fullText,
+                        maskPreview = config.maskClipboardPreview,
+                    )
+                }
+                storage.upsert(
+                    ClipboardHistoryMerger.buildLocalTextEntity(
+                        text = fullText,
+                        state = ClipboardSyncState.SYNCED,
+                        nowMs = nowMs,
+                        existing = existingOfficial,
+                        errorMessage = if (written) {
+                            null
+                        } else {
+                            "后台写入被系统拦截，已缓存点击复制（或设剪贴板权限为始终允许）"
+                        },
+                        autoWritten = written,
+                    ).copy(signalHash = signalHash),
+                )
+                if (written) {
+                    updateAlignedSuccess("解锁后已自动拉取并写入本机", contentHash, fullText)
+                }
+            }
+
+            "Image" -> {
+                if (!config.autoWriteImage) return
+                val seedEntity = deferredEntity ?: ClipboardHistoryEntity(
+                    profileId = if (snapHash.isNotBlank()) {
+                        SyncClipboardProfile.profileId("Image", snapHash)
+                    } else {
+                        "signal-unlock-$nowMs"
+                    },
+                    type = "Image",
+                    contentHash = snapHash,
+                    fileName = snapshot.dataName,
+                    previewText = snapshot.dataName,
+                    hasData = true,
+                    size = snapshot.size ?: 0L,
+                    createdAtMs = nowMs,
+                    lastModifiedMs = nowMs,
+                    lastAccessedMs = nowMs,
+                )
+                val syntheticEntry = ClipboardEntry(
+                    sha256 = "",
+                    type = "Image",
+                    resolvedText = null,
+                    truncated = false,
+                    textBytes = 0,
+                    fileName = snapshot.dataName,
+                    tsSec = nowMs / 1000L,
+                    sizeBytes = snapshot.size ?: 0L,
+                )
+                autoFetchAndWriteImage(context, syntheticEntry, seedEntity, config)
+            }
+        }
+    }
+
     override fun onResetState() {
         initialRemoteSyncAttempted = false
+        pendingUnlockSync.set(false)
+        lastDeferredEntityId = null
         _loadedRemotePage.value = 0
         _hasMoreRemote.value = false
         ClipboardLoopGuard.clear()

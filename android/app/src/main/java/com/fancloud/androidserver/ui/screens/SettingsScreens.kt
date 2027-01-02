@@ -757,6 +757,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
     var maxKbText by remember(saved) { mutableStateOf(saved.autoWriteMaxKb.toString()) }
     var autoWriteImage by remember(saved) { mutableStateOf(saved.autoWriteImage) }
     var maxImageMbText by remember(saved) { mutableStateOf(saved.autoWriteImageMaxMb.toString()) }
+    var autoWriteOnlyWhenUnlocked by remember(saved) { mutableStateOf(saved.autoWriteOnlyWhenUnlocked) }
     var maskPreview by remember(saved) { mutableStateOf(saved.maskClipboardPreview) }
     var captureLocal by remember(saved) { mutableStateOf(saved.captureLocalOnForeground) }
     var showPass by remember { mutableStateOf(false) }
@@ -1064,6 +1065,37 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
+                            text = "仅亮屏解锁后自动同步",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AppColors.InkPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "锁屏期间只记录信号不下载正文/图片，解锁瞬间自动合并拉取最新一条并写入剪贴板（更省电省流）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.InkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = autoWriteOnlyWhenUnlocked,
+                        onCheckedChange = { autoWriteOnlyWhenUnlocked = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AppColors.Primary,
+                        ),
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = AppColors.HairlineSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
                             text = "进入剪贴板页时自动收录本机内容",
                             style = MaterialTheme.typography.titleSmall,
                             color = AppColors.InkPrimary,
@@ -1182,6 +1214,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 autoWriteMaxKb = parsedMaxKb,
                 autoWriteImage = autoWriteImage,
                 autoWriteImageMaxMb = parsedMaxImageMb,
+                autoWriteOnlyWhenUnlocked = autoWriteOnlyWhenUnlocked,
                 maskClipboardPreview = maskPreview,
                 captureLocalOnForeground = captureLocal,
             )

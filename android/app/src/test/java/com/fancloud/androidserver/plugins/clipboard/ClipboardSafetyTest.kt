@@ -157,4 +157,59 @@ class ClipboardSafetyTest {
             evaluateAutoWriteDecision(imageEntry.copy(sizeBytes = 0L), cfg),
         )
     }
+
+    @Test
+    fun evaluateAutoWriteDefersTextAndImageWhileLockedWhenOnlyWhenUnlockedEnabled() {
+        val cfg = ServerConfig(
+            syncClipboardUrl = "https://clip.example.com",
+            syncClipboardUser = "alice",
+            syncClipboardPass = "secret",
+            autoWriteClipboard = true,
+            autoWriteMaxKb = 256,
+            autoWriteImage = true,
+            autoWriteImageMaxMb = 10,
+            autoWriteOnlyWhenUnlocked = true,
+        )
+        val textSignal = ClipboardEntry(
+            sha256 = "t1",
+            type = "Text",
+            resolvedText = null,
+            truncated = true,
+            textBytes = 128,
+            fileName = "",
+            tsSec = 1L,
+        )
+        val inlineText = textSignal.copy(resolvedText = "hello", truncated = false, textBytes = 5)
+        val imageSignal = ClipboardEntry(
+            sha256 = "i1",
+            type = "Image",
+            resolvedText = null,
+            truncated = false,
+            textBytes = 0,
+            fileName = "shot.png",
+            tsSec = 1L,
+            sizeBytes = 1024L * 1024L,
+        )
+
+        // Locked: defers both text (signal/inline) and image
+        assertEquals(AutoWriteDecision.DeferredUntilUnlock, evaluateAutoWriteDecision(textSignal, cfg, deviceUnlocked = false))
+        assertEquals(AutoWriteDecision.DeferredUntilUnlock, evaluateAutoWriteDecision(inlineText, cfg, deviceUnlocked = false))
+        assertEquals(AutoWriteDecision.DeferredUntilUnlock, evaluateAutoWriteDecision(imageSignal, cfg, deviceUnlocked = false))
+
+        // Unlocked: proceeds normally
+        assertEquals(AutoWriteDecision.FetchAndWrite, evaluateAutoWriteDecision(textSignal, cfg, deviceUnlocked = true))
+        assertEquals(AutoWriteDecision.WriteInline("hello"), evaluateAutoWriteDecision(inlineText, cfg, deviceUnlocked = true))
+        assertEquals(AutoWriteDecision.FetchAndWriteImage, evaluateAutoWriteDecision(imageSignal, cfg, deviceUnlocked = true))
+
+        // Toggle disabled: writes even while locked
+        val alwaysCfg = cfg.copy(autoWriteOnlyWhenUnlocked = false)
+        assertEquals(AutoWriteDecision.FetchAndWrite, evaluateAutoWriteDecision(textSignal, alwaysCfg, deviceUnlocked = false))
+        assertEquals(AutoWriteDecision.FetchAndWriteImage, evaluateAutoWriteDecision(imageSignal, alwaysCfg, deviceUnlocked = false))
+
+        // Size cap still takes precedence over unlock deferral
+        assertEquals(
+            AutoWriteDecision.ImageExceedsLimit(12L * 1024 * 1024, 10L * 1024 * 1024),
+            evaluateAutoWriteDecision(imageSignal.copy(sizeBytes = 12L * 1024 * 1024), cfg, deviceUnlocked = false),
+        )
+    }
 }

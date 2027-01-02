@@ -1,6 +1,7 @@
 package com.fancloud.androidserver.core.connection
 
 import android.app.AlarmManager
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -78,6 +79,7 @@ class UnifiedPushService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var coordinator: ConnectionCoordinator
     private lateinit var powerManager: PowerManager
+    private lateinit var keyguardManager: KeyguardManager
     private lateinit var lifecycleWakeLock: PowerManager.WakeLock
     private lateinit var messageWakeLock: PowerManager.WakeLock
     private lateinit var alarmManager: AlarmManager
@@ -131,10 +133,16 @@ class UnifiedPushService : Service() {
                     }
                 }
 
-                Intent.ACTION_SCREEN_ON,
-                Intent.ACTION_USER_PRESENT,
-                -> {
+                Intent.ACTION_SCREEN_ON -> {
                     coordinator.verifyConnectionLiveness("screen_wake")
+                    if (!keyguardManager.isKeyguardLocked) {
+                        (application as AndroidServerApp).clipboardPlugin.onDeviceUnlocked(applicationContext)
+                    }
+                }
+
+                Intent.ACTION_USER_PRESENT -> {
+                    coordinator.verifyConnectionLiveness("screen_wake")
+                    (application as AndroidServerApp).clipboardPlugin.onDeviceUnlocked(applicationContext)
                 }
             }
         }
@@ -145,6 +153,7 @@ class UnifiedPushService : Service() {
         createStatusChannel()
 
         powerManager = getSystemService(PowerManager::class.java)
+        keyguardManager = getSystemService(KeyguardManager::class.java)
         alarmManager = getSystemService(AlarmManager::class.java)
         lifecycleWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::LifecycleLock").apply {
             setReferenceCounted(false)
