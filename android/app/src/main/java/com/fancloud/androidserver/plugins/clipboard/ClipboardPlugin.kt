@@ -213,7 +213,13 @@ class ClipboardPlugin(
         val tsMs = tsSec * 1000L
         val signalHash = hash.ifBlank { message.id }
         val textBytes = obj.optInt("text_bytes", rawText.toByteArray(Charsets.UTF_8).size)
-        val reportedSize = obj.optLong("size", textBytes.toLong()).coerceAtLeast(0L)
+        val reportedSize = if (obj.has("size")) {
+            obj.optLong("size", 0L).coerceAtLeast(0L)
+        } else if (type == "Text") {
+            textBytes.toLong().coerceAtLeast(0L)
+        } else {
+            0L
+        }
         val reportedContentHash = obj.optString("content_hash").trim().uppercase(Locale.US)
         val fileName = obj.optString("file")
 
@@ -252,8 +258,8 @@ class ClipboardPlugin(
                 previewText = existing?.previewText?.takeIf { it.isNotBlank() } ?: fileName,
                 fullText = existing?.fullText,
                 hasData = true,
-                fileName = fileName,
-                size = if (reportedSize > 0L) reportedSize else textBytes.toLong(),
+                fileName = fileName.ifBlank { existing?.fileName.orEmpty() },
+                size = if (reportedSize > 0L) reportedSize else (existing?.size ?: 0L),
                 localFilePath = existing?.localFilePath,
                 transferDataHash = existing?.transferDataHash,
                 syncState = if (hasLocal) {
@@ -290,7 +296,79 @@ class ClipboardPlugin(
         }
 
         performAutoWriteIfNeeded(context, entry, entity, config)
+        if (inlineResolved == null && config.isSyncClipboardConfigured() &&
+            (type != "Text" || !config.autoWriteClipboard)
+        ) {
+            AppRuntime.appScope.launch(Dispatchers.IO) {
+                resolveSignalMetadataInBackground(config, entity)
+            }
+        }
         return true
+    }
+
+    private suspend fun resolveSignalMetadataInBackground(
+        cfg: ServerConfig,
+        placeholder: ClipboardHistoryEntity,
+    ) {
+        if (placeholder.isOfficialRecord && (placeholder.type == "Text" || placeholder.fileName.isNotBlank())) {
+            return
+        }
+        runCatching {
+            syncCloudHistory(page = 1, checkCapabilities = false)
+            // If still unresolved (e.g. WebDAV-only server without /api/history), upgrade from current snapshot
+            val stillThere = storage.getById(placeholder.profileId) ?: return@runCatching
+            if (stillThere.isOfficialRecord && stillThere.fileName.isNotBlank()) return@runCatching
+            upgradePlaceholderFromSnapshot(cfg, stillThere)
+        }
+    }
+
+    private suspend fun upgradePlaceholderFromSnapshot(
+        cfg: ServerConfig,
+        item: ClipboardHistoryEntity,
+    ): ClipboardHistoryEntity? {
+        val snapshot = SyncClipboardClient.fetchCurrentSnapshot(cfg).getOrNull() ?: return null
+        if (!snapshot.type.equals(item.type, ignoreCase = true)) return null
+        if (item.type != "Text" && !SyncClipboardProfile.isValidTransferFileName(snapshot.dataName)) return null
+
+        val snapHash = snapshot.resolvedContentHash().orEmpty()
+        val snapText = snapshot.text.ifBlank { snapshot.dataName }
+        val bridgeSig = if (snapshot.type == "Text") {
+            ClipboardLoopGuard.computeHash("Text", snapshot.text, snapshot.dataName)
+        } else {
+            ClipboardLoopGuard.computeHash(snapshot.type, snapText, snapshot.dataName, snapHash)
+        }
+        val legacySig = ClipboardLoopGuard.computeHash(snapshot.type, snapText, snapshot.dataName)
+
+        val matches = item.signalHash.isBlank() ||
+            item.signalHash == bridgeSig ||
+            item.signalHash == legacySig ||
+            (item.contentHash.isNotBlank() && item.contentHash.equals(snapHash, ignoreCase = true))
+        if (!matches) return null
+
+        val upgradedId = if (snapHash.isNotBlank()) {
+            SyncClipboardProfile.profileId(snapshot.type, snapHash)
+        } else {
+            item.profileId
+        }
+        val upgraded = item.copy(
+            profileId = upgradedId,
+            contentHash = snapHash.ifBlank { item.contentHash },
+            signalHash = bridgeSig.ifBlank { item.signalHash },
+            fileName = if (snapshot.type != "Text") snapshot.dataName else item.fileName,
+            previewText = if (snapshot.type != "Text") {
+                snapshot.dataName
+            } else {
+                ClipboardHistoryMerger.makePreview(snapshot.text)
+            },
+            size = snapshot.size ?: item.size,
+            transferDataHash = snapshot.transferDataHash ?: item.transferDataHash,
+            lastError = null,
+        )
+        if (upgraded.profileId != item.profileId) {
+            storage.deleteById(item.profileId)
+        }
+        storage.upsert(upgraded)
+        return upgraded
     }
 
     private suspend fun performAutoWriteIfNeeded(
@@ -1414,42 +1492,120 @@ class ClipboardPlugin(
         }
     }
 
+    private suspend fun resolveMediaRecordForDownload(
+        cfg: ServerConfig,
+        item: ClipboardHistoryEntity,
+    ): ClipboardHistoryEntity? {
+        if (item.isOfficialRecord && item.fileName.isNotBlank()) {
+            return item
+        }
+        syncCloudHistory(page = 1, checkCapabilities = false)
+        val all = storage.getAllSnapshot()
+        val matchedOfficial = all.firstOrNull { candidate ->
+            candidate.isOfficialRecord &&
+                candidate.type.equals(item.type, ignoreCase = true) &&
+                candidate.fileName.isNotBlank() &&
+                (
+                    (item.signalHash.isNotBlank() && candidate.signalHash == item.signalHash) ||
+                        (item.contentHash.isNotBlank() && candidate.contentHash.equals(item.contentHash, ignoreCase = true))
+                    )
+        }
+        if (matchedOfficial != null) {
+            if (!item.isOfficialRecord && item.profileId != matchedOfficial.profileId) {
+                storage.deleteById(item.profileId)
+            }
+            return matchedOfficial
+        }
+        return upgradePlaceholderFromSnapshot(cfg, item)
+    }
+
     private fun downloadMediaRecordAndHandle(context: Context, item: ClipboardHistoryEntity) {
         val cfg = configStore.current
         if (!cfg.isSyncClipboardConfigured()) {
             Toast.makeText(context, "请先配置 SyncClipboard 服务器", Toast.LENGTH_SHORT).show()
             return
         }
-        val mediaName = item.fileName.ifBlank { item.previewText.ifBlank { "${item.type}.bin" } }
-        val destFile = ClipboardMediaStore.destinationFile(context, item.profileId, mediaName)
 
         AppRuntime.appScope.launch {
             storage.upsert(item.copy(syncState = ClipboardSyncState.DOWNLOADING.name, lastError = null))
+            val initialLabel = item.fileName.ifBlank { item.previewText.ifBlank { item.type } }
             _syncStatus.update {
                 it.copy(
                     phase = SyncOpPhase.SYNCING,
-                    lastActionLabel = "正在下载 [${item.type}] $mediaName…",
+                    lastActionLabel = "正在下载 [${item.type}] $initialLabel…",
+                    lastError = null,
+                )
+            }
+
+            val resolvedItem = withContext(Dispatchers.IO) {
+                resolveMediaRecordForDownload(cfg, item)
+            }
+            if (resolvedItem == null) {
+                val errMsg = "云端文件记录已更新或过期，请下拉刷新历史后重试"
+                storage.upsert(
+                    item.copy(
+                        syncState = ClipboardSyncState.SYNC_ERROR.name,
+                        lastError = errMsg,
+                        remoteExpired = true,
+                    ),
+                )
+                _syncStatus.update {
+                    it.copy(
+                        phase = SyncOpPhase.ERROR,
+                        lastActionLabel = "下载媒体失败",
+                        lastError = errMsg,
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            val mediaName = resolvedItem.fileName.ifBlank { resolvedItem.previewText }
+            val destFile = ClipboardMediaStore.destinationFile(context, resolvedItem.profileId, mediaName)
+            storage.upsert(resolvedItem.copy(syncState = ClipboardSyncState.DOWNLOADING.name, lastError = null))
+            _syncStatus.update {
+                it.copy(
+                    phase = SyncOpPhase.SYNCING,
+                    lastActionLabel = "正在下载 [${resolvedItem.type}] $mediaName…",
                     lastError = null,
                 )
             }
 
             val dlRes = withContext(Dispatchers.IO) {
-                if (item.isOfficialRecord) {
-                    SyncClipboardClient.downloadHistoryMedia(
+                if (resolvedItem.isOfficialRecord) {
+                    val histRes = SyncClipboardClient.downloadHistoryMedia(
                         config = cfg,
-                        profileId = item.profileId,
+                        profileId = resolvedItem.profileId,
                         fileName = mediaName,
                         destFile = destFile,
-                        expectedProfileHash = item.contentHash.takeIf { it.isNotBlank() },
-                        type = item.type,
+                        expectedProfileHash = resolvedItem.contentHash.takeIf { it.isNotBlank() },
+                        type = resolvedItem.type,
                     )
+                    if (histRes.isFailure &&
+                        histRes.exceptionOrNull()?.message?.contains("HTTP 404") == true &&
+                        SyncClipboardProfile.isValidTransferFileName(mediaName)
+                    ) {
+                        SyncClipboardClient.downloadCurrentMedia(
+                            config = cfg,
+                            fileName = mediaName,
+                            destFile = destFile,
+                            expectedTransferHash = resolvedItem.transferDataHash,
+                            expectedProfileHash = resolvedItem.contentHash.takeIf { it.isNotBlank() },
+                            type = resolvedItem.type,
+                        )
+                    } else {
+                        histRes
+                    }
                 } else {
                     SyncClipboardClient.downloadCurrentMedia(
                         config = cfg,
                         fileName = mediaName,
                         destFile = destFile,
-                        expectedProfileHash = item.contentHash.takeIf { it.isNotBlank() },
-                        type = item.type,
+                        expectedTransferHash = resolvedItem.transferDataHash,
+                        expectedProfileHash = resolvedItem.contentHash.takeIf { it.isNotBlank() },
+                        type = resolvedItem.type,
                     )
                 }
             }
@@ -1457,15 +1613,15 @@ class ClipboardPlugin(
             val nowMs = System.currentTimeMillis()
             dlRes.onSuccess { downloaded ->
                 ClipboardMediaStore.trimCacheIfNeeded(context)
-                val resolvedHash = item.contentHash.ifBlank {
+                val resolvedHash = resolvedItem.contentHash.ifBlank {
                     SyncClipboardProfile.computeFileProfileHash(mediaName, downloaded.transferDataHash)
                 }
-                val officialId = SyncClipboardProfile.profileId(item.type, resolvedHash)
-                if (!item.isOfficialRecord && item.profileId != officialId) {
-                    storage.deleteById(item.profileId)
+                val officialId = SyncClipboardProfile.profileId(resolvedItem.type, resolvedHash)
+                if (!resolvedItem.isOfficialRecord && resolvedItem.profileId != officialId) {
+                    storage.deleteById(resolvedItem.profileId)
                 }
                 storage.upsert(
-                    item.copy(
+                    resolvedItem.copy(
                         profileId = officialId,
                         contentHash = resolvedHash,
                         fileName = mediaName,
@@ -1480,7 +1636,7 @@ class ClipboardPlugin(
                     ),
                 )
 
-                val copiedImage = if (item.type.equals("Image", ignoreCase = true)) {
+                val copiedImage = if (resolvedItem.type.equals("Image", ignoreCase = true)) {
                     withContext(Dispatchers.Main) {
                         ClipboardMediaStore.copyImageToSystemClipboard(context, downloaded.file)
                     }
@@ -1492,7 +1648,7 @@ class ClipboardPlugin(
                         context = context,
                         sourceFile = downloaded.file,
                         fileName = mediaName,
-                        type = item.type,
+                        type = resolvedItem.type,
                         mimeType = downloaded.contentType,
                     ).getOrNull()
                 }
@@ -1500,7 +1656,7 @@ class ClipboardPlugin(
                     val localHash = if (copiedImage) resolvedHash else cur.localHash
                     cur.copy(
                         phase = SyncOpPhase.SUCCESS,
-                        lastActionLabel = "已下载 [${item.type}] $mediaName",
+                        lastActionLabel = "已下载 [${resolvedItem.type}] $mediaName",
                         lastSuccessAtMs = nowMs,
                         lastError = null,
                         localHash = localHash,
@@ -1509,9 +1665,9 @@ class ClipboardPlugin(
                 }
                 withContext(Dispatchers.Main) {
                     val msg = when {
-                        item.type.equals("Image", ignoreCase = true) && copiedImage && savedPath != null ->
+                        resolvedItem.type.equals("Image", ignoreCase = true) && copiedImage && savedPath != null ->
                             "已复制图片到剪贴板并保存到 $savedPath"
-                        item.type.equals("Image", ignoreCase = true) && copiedImage ->
+                        resolvedItem.type.equals("Image", ignoreCase = true) && copiedImage ->
                             "已复制图片到本机剪贴板"
                         savedPath != null ->
                             "已保存到 $savedPath"
@@ -1523,7 +1679,7 @@ class ClipboardPlugin(
             }.onFailure { err ->
                 val errMsg = err.message ?: "下载失败"
                 storage.upsert(
-                    item.copy(
+                    resolvedItem.copy(
                         syncState = ClipboardSyncState.SYNC_ERROR.name,
                         lastError = errMsg,
                     ),

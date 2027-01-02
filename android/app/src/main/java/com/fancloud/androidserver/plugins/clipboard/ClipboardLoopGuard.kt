@@ -58,14 +58,29 @@ class LoopGuardEngine(
 
 /**
  * Global loop guard singleton.
- * Hash algorithm MUST stay identical to server/bridges/syncclipboard-bridge/bridge.py.
+ * Hash algorithm matches server syncclipboard-bridge (Rust appends profile hash for non-Text).
  */
 object ClipboardLoopGuard {
     private val engine = LoopGuardEngine()
 
-    fun computeHash(type: String, clipboard: String, fileName: String): String {
+    fun computeHash(
+        type: String,
+        clipboard: String,
+        fileName: String,
+        contentHash: String = "",
+    ): String {
+        val raw = buildString {
+            append(type)
+            append('|')
+            append(clipboard)
+            append('|')
+            append(fileName)
+            if (type != "Text" && contentHash.isNotBlank()) {
+                append(contentHash)
+            }
+        }
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest("$type|$clipboard|$fileName".toByteArray(Charsets.UTF_8))
+            .digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
 

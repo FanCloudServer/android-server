@@ -96,7 +96,7 @@ object ClipboardHistoryMerger {
     ): ClipboardHistoryEntity {
         val normalizedType = SyncClipboardProfile.normalizeProfileType(type)
         val profileId = SyncClipboardProfile.profileId(normalizedType, profileHash)
-        val signalHash = ClipboardLoopGuard.computeHash(normalizedType, fileName, fileName)
+        val signalHash = ClipboardLoopGuard.computeHash(normalizedType, fileName, fileName, profileHash)
         return ClipboardHistoryEntity(
             profileId = profileId,
             type = normalizedType,
@@ -149,22 +149,28 @@ object ClipboardHistoryMerger {
             val computedSignalHash = if (remote.type == "Text") {
                 ClipboardLoopGuard.computeHash("Text", remote.text, "")
             } else {
+                ClipboardLoopGuard.computeHash(remote.type, remote.text, remote.text, remote.hash)
+            }
+            val legacySignalHash = if (remote.type == "Text") {
+                computedSignalHash
+            } else {
                 ClipboardLoopGuard.computeHash(remote.type, remote.text, remote.text)
             }
 
             // Reconcile any temporary ntfy signal placeholder matching this remote record
-            for (placeholder in signalPlaceholders) {
-                val matchesSignal = computedSignalHash.isNotEmpty() && placeholder.signalHash == computedSignalHash
-                val matchesHash = placeholder.contentHash.equals(remote.hash, ignoreCase = true)
+            val matchedForRemote = signalPlaceholders.filter { placeholder ->
+                val matchesSignal = (computedSignalHash.isNotEmpty() && placeholder.signalHash == computedSignalHash) ||
+                    (legacySignalHash.isNotEmpty() && placeholder.signalHash == legacySignalHash)
+                val matchesHash = placeholder.contentHash.isNotBlank() &&
+                    placeholder.contentHash.equals(remote.hash, ignoreCase = true)
                 val matchesText = placeholder.fullText != null &&
                     SyncClipboardProfile.computeContentHash(placeholder.fullText)
                         .equals(remote.hash, ignoreCase = true)
-                if (matchesSignal || matchesHash || matchesText) {
-                    obsoleteSignals += placeholder.profileId
-                }
+                matchesSignal || matchesHash || matchesText
             }
+            matchedForRemote.forEach { obsoleteSignals += it.profileId }
 
-            val matchedPlaceholder = signalPlaceholders.firstOrNull { it.profileId in obsoleteSignals }
+            val matchedPlaceholder = matchedForRemote.firstOrNull()
             val finalFullText = resolvedFullText ?: matchedPlaceholder?.fullText
             val finalLocalPath = existingLocalPath ?: matchedPlaceholder?.localFilePath?.takeIf {
                 it.isNotBlank() && File(it).exists()

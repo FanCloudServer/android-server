@@ -143,8 +143,8 @@ object SyncClipboardClient {
         val transferDataHash = runCatching { SyncClipboardProfile.computeFileSha256Upper(file) }
             .getOrElse { return Result.failure(it) }
         val profileHash = SyncClipboardProfile.computeFileProfileHash(fileName, transferDataHash)
-        // Matches bridge.py: compute_clip_hash(type, text=fileName, file_name=fileName)
-        val signalHash = ClipboardLoopGuard.computeHash(normalizedType, fileName, fileName)
+        // Matches Rust syncclipboard-bridge: SHA256("Type|text|file" + hash) for non-Text
+        val signalHash = ClipboardLoopGuard.computeHash(normalizedType, fileName, fileName, profileHash)
         val ticketId = ClipboardLoopGuard.beginLocalUpload(signalHash)
 
         return runCatching {

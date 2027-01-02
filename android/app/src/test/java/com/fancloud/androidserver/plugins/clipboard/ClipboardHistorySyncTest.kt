@@ -222,6 +222,87 @@ class ClipboardHistorySyncTest {
     }
 
     @Test
+    fun mergePlanReconcilesRustBridgeMediaSignalPlaceholders() {
+        val hashA = "A84143F00FC65ACF400EB3CCA59D26A9911536EE32FBD2FFAB5E528201F12B8A"
+        val hashB = "85A835D90DB7E35C36C66DE7D65B51A3C3F994EA0DEC4FD00D2AEDD17DC15F3B"
+        val bridgeSigA = ClipboardLoopGuard.computeHash("File", "code_artifact.html", "code_artifact.html", hashA)
+        val bridgeSigB = ClipboardLoopGuard.computeHash("File", "card-template-config.json", "card-template-config.json", hashB)
+
+        val placeholderA = ClipboardHistoryEntity(
+            profileId = "signal-$bridgeSigA",
+            type = "File",
+            contentHash = "",
+            signalHash = bridgeSigA,
+            fileName = "",
+            previewText = "",
+            hasData = true,
+            syncState = ClipboardSyncState.SYNC_ERROR.name,
+            lastError = "媒体下载失败: HTTP 404",
+        )
+        val placeholderB = ClipboardHistoryEntity(
+            profileId = "signal-$bridgeSigB",
+            type = "File",
+            contentHash = "",
+            signalHash = bridgeSigB,
+            fileName = "",
+            previewText = "",
+            hasData = true,
+            syncState = ClipboardSyncState.SYNC_ERROR.name,
+            lastError = "媒体下载失败: HTTP 404",
+        )
+
+        val remote = listOf(
+            RemoteHistoryRecord(
+                profileId = SyncClipboardProfile.profileId("File", hashA),
+                type = "File",
+                hash = hashA,
+                text = "code_artifact.html",
+                title = null,
+                tags = emptyList(),
+                createTimeMs = 1000L,
+                lastModifiedMs = 2000L,
+                lastAccessedMs = 2000L,
+                starred = false,
+                pinned = false,
+                size = 116558L,
+                hasData = true,
+                isDeleted = false,
+            ),
+            RemoteHistoryRecord(
+                profileId = SyncClipboardProfile.profileId("File", hashB),
+                type = "File",
+                hash = hashB,
+                text = "card-template-config.json",
+                title = null,
+                tags = emptyList(),
+                createTimeMs = 1000L,
+                lastModifiedMs = 1500L,
+                lastAccessedMs = 1500L,
+                starred = false,
+                pinned = false,
+                size = 1958631L,
+                hasData = true,
+                isDeleted = false,
+            ),
+        )
+
+        val plan = ClipboardHistoryMerger.buildMergePlan(listOf(placeholderA, placeholderB), remote)
+        assertEquals(setOf("signal-$bridgeSigA", "signal-$bridgeSigB"), plan.obsoleteSignalIds.toSet())
+        assertEquals(2, plan.toUpsert.size)
+
+        val mergedA = plan.toUpsert.first { it.contentHash == hashA }
+        assertEquals("code_artifact.html", mergedA.fileName)
+        assertEquals("code_artifact.html", mergedA.previewText)
+        assertEquals(116558L, mergedA.size)
+        assertEquals(ClipboardSyncState.SERVER_ONLY, mergedA.stateEnum)
+        assertNull(mergedA.lastError)
+
+        val mergedB = plan.toUpsert.first { it.contentHash == hashB }
+        assertEquals("card-template-config.json", mergedB.fileName)
+        assertEquals(1958631L, mergedB.size)
+    }
+
+    @Test
     fun alignmentDetectsInSyncCloudNewerAndEmptyLocal() {
         val h1 = SyncClipboardProfile.computeContentHash("alpha")
         val h2 = SyncClipboardProfile.computeContentHash("beta")

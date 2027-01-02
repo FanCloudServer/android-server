@@ -23,8 +23,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -47,6 +49,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 
 @Composable
 internal fun ClipboardSyncStatusCard(
@@ -343,7 +346,11 @@ internal fun ClipboardHistoryEntityCard(
                                 contentColor = AppColors.OnTertiaryContainer,
                             )
                             ClipboardSyncState.SERVER_ONLY -> StatusPill(
-                                text = if (isMedia) "仅云端 · ${item.type} · $sizeLabel" else "仅云端 · 点击下载",
+                                text = when {
+                                    isMedia && item.size > 0L -> "仅云端 · ${item.type} · $sizeLabel"
+                                    isMedia -> "仅云端 · ${item.type}"
+                                    else -> "仅云端 · 点击下载"
+                                },
                                 dotColor = AppColors.InkMuted,
                                 containerColor = AppColors.SurfaceLow,
                                 contentColor = AppColors.InkSecondary,
@@ -415,8 +422,15 @@ internal fun ClipboardHistoryEntityCard(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        val rawMediaName = item.fileName.ifBlank { item.previewText }
                         val displayBody = when {
-                            isMedia -> item.fileName.ifBlank { item.previewText.ifBlank { "[${item.type}]" } }
+                            isMedia -> rawMediaName.ifBlank {
+                                if (state == ClipboardSyncState.DOWNLOADING) {
+                                    "正在同步文件名…"
+                                } else {
+                                    "[${item.type}] 待同步文件名"
+                                }
+                            }
                             item.previewText.isNotBlank() -> item.previewText
                             item.fullText != null -> ClipboardHistoryMerger.makePreview(item.fullText)
                             else -> "sha256: ${(item.contentHash.ifBlank { item.signalHash }).take(12)}…"
@@ -424,6 +438,9 @@ internal fun ClipboardHistoryEntityCard(
 
                         if (isMedia) {
                             val isImage = item.type.equals("Image", ignoreCase = true)
+                            val mediaVisual = remember(rawMediaName, item.type) {
+                                resolveMediaVisualMeta(rawMediaName, item.type)
+                            }
                             var thumbnail by remember(localMediaFile?.absolutePath, isImage) {
                                 mutableStateOf<ImageBitmap?>(null)
                             }
@@ -459,27 +476,51 @@ internal fun ClipboardHistoryEntityCard(
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Icon(
-                                        imageVector = if (isImage) {
-                                            Icons.Rounded.Image
-                                        } else {
-                                            Icons.Rounded.Description
-                                        },
-                                        contentDescription = null,
-                                        tint = AppColors.InkSecondary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = displayBody,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AppColors.InkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(mediaVisual.containerColor),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = mediaVisual.icon,
+                                            contentDescription = null,
+                                            tint = mediaVisual.iconColor,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    Column(
                                         modifier = Modifier.weight(1f),
-                                    )
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = displayBody,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = AppColors.InkPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val metaParts = buildList {
+                                            mediaVisual.extLabel?.let { add(it) }
+                                            if (item.size > 0L) add(sizeLabel)
+                                            val shortId = item.contentHash.take(6)
+                                            if (shortId.isNotEmpty()) add("#$shortId")
+                                        }
+                                        if (metaParts.isNotEmpty()) {
+                                            Text(
+                                                text = metaParts.joinToString(" · "),
+                                                style = AppMonoText.Caption,
+                                                color = AppColors.InkMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                     if (localMediaFile != null) {
                                         Text(
                                             text = "保存",
@@ -709,6 +750,71 @@ internal fun Context.copyRemoteText(
     }
     Toast.makeText(this, success, Toast.LENGTH_SHORT).show()
     return true
+}
+
+private data class MediaVisualMeta(
+    val icon: ImageVector,
+    val iconColor: Color,
+    val containerColor: Color,
+    val extLabel: String?,
+)
+
+private fun resolveMediaVisualMeta(fileName: String, type: String): MediaVisualMeta {
+    val ext = fileName.substringAfterLast('.', "")
+        .takeIf { fileName.contains('.') && it.length in 1..6 && it.all { ch -> ch.isLetterOrDigit() } }
+        ?.uppercase(Locale.US)
+    val isImage = type.equals("Image", ignoreCase = true) ||
+        ext in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "HEIC", "SVG")
+    return when {
+        isImage -> MediaVisualMeta(
+            icon = Icons.Rounded.Image,
+            iconColor = AppColors.Primary,
+            containerColor = AppColors.PrimaryTint,
+            extLabel = ext ?: "IMAGE",
+        )
+        ext == "PDF" -> MediaVisualMeta(
+            icon = Icons.Rounded.PictureAsPdf,
+            iconColor = AppColors.OnErrorContainer,
+            containerColor = AppColors.ErrorContainer,
+            extLabel = "PDF",
+        )
+        ext in setOf("ZIP", "RAR", "7Z", "TAR", "GZ", "BZ2", "XZ", "APK") || type.equals("Group", ignoreCase = true) -> MediaVisualMeta(
+            icon = Icons.Rounded.FolderZip,
+            iconColor = AppColors.OnTertiaryContainer,
+            containerColor = AppColors.TertiaryContainer,
+            extLabel = ext ?: "ZIP",
+        )
+        ext in setOf("HTML", "HTM", "JSON", "XML", "YAML", "YML", "JS", "TS", "KT", "JAVA", "PY", "RS", "SH", "CSS", "MD", "SQL") -> MediaVisualMeta(
+            icon = Icons.Rounded.Code,
+            iconColor = AppColors.Primary,
+            containerColor = AppColors.PrimaryTint,
+            extLabel = ext,
+        )
+        ext in setOf("MP4", "MKV", "MOV", "AVI", "WEBM") -> MediaVisualMeta(
+            icon = Icons.Rounded.VideoFile,
+            iconColor = AppColors.OnErrorContainer,
+            containerColor = AppColors.ErrorContainer,
+            extLabel = ext,
+        )
+        ext in setOf("MP3", "WAV", "FLAC", "M4A", "AAC", "OGG") -> MediaVisualMeta(
+            icon = Icons.Rounded.AudioFile,
+            iconColor = AppColors.OnSecondaryContainer,
+            containerColor = AppColors.SecondaryContainer,
+            extLabel = ext,
+        )
+        ext in setOf("DOC", "DOCX", "XLS", "XLSX", "CSV", "PPT", "PPTX", "TXT", "LOG") -> MediaVisualMeta(
+            icon = Icons.Rounded.Description,
+            iconColor = AppColors.OnSecondaryContainer,
+            containerColor = AppColors.SecondaryContainer,
+            extLabel = ext,
+        )
+        else -> MediaVisualMeta(
+            icon = Icons.Rounded.InsertDriveFile,
+            iconColor = AppColors.InkSecondary,
+            containerColor = AppColors.SurfaceLowest,
+            extLabel = ext ?: type.uppercase(Locale.US),
+        )
+    }
 }
 
 private fun decodeSampledImageBitmap(file: File, maxDimPx: Int): ImageBitmap? = runCatching {
