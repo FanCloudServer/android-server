@@ -42,6 +42,9 @@ import com.fancloud.androidserver.core.connection.UnifiedPushService
 import com.fancloud.androidserver.core.plugin.BackgroundPlugin
 import com.fancloud.androidserver.core.plugin.PluginDashboardState
 import com.fancloud.androidserver.core.plugin.PluginTone
+import com.fancloud.androidserver.core.runtime.AppRuntime
+import com.fancloud.androidserver.plugins.alerts.data.AlertHistoryStorage
+import com.fancloud.androidserver.plugins.alerts.data.InMemoryAlertHistoryStorage
 import com.fancloud.androidserver.ui.components.AppTopHeader
 import com.fancloud.androidserver.ui.components.HairlineCard
 import com.fancloud.androidserver.ui.components.StatusPill
@@ -54,8 +57,9 @@ import com.fancloud.androidserver.ui.theme.AppMonoText
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -69,10 +73,12 @@ data class AlertRecord(
     val tags: List<String> = emptyList(),
 )
 
-class NtfyAlertsPlugin : BackgroundPlugin {
+class NtfyAlertsPlugin(
+    private val storage: AlertHistoryStorage = InMemoryAlertHistoryStorage(),
+) : BackgroundPlugin {
     companion object {
         private const val ALERT_CHANNEL_ID = "ch_ntfy_alerts_high"
-        private const val MAX_HISTORY = 100
+        private const val MAX_HISTORY = 500
         private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
     }
 
@@ -85,6 +91,19 @@ class NtfyAlertsPlugin : BackgroundPlugin {
     private val records = MutableStateFlow<List<AlertRecord>>(emptyList())
     private val _unreadCount = MutableStateFlow(0)
     val unreadCount: StateFlow<Int> = _unreadCount.asStateFlow()
+
+    init {
+        AppRuntime.appScope.launch {
+            storage.observeAll().collect { list ->
+                records.value = list
+            }
+        }
+        AppRuntime.appScope.launch {
+            storage.observeUnreadCount().collect { count ->
+                _unreadCount.value = count
+            }
+        }
+    }
 
     override fun subscribedTopics(config: ServerConfig): Set<String> = config.parsedAlertTopics()
 
@@ -105,25 +124,27 @@ class NtfyAlertsPlugin : BackgroundPlugin {
             receivedAtMs = message.time * 1000L,
             tags = message.tags,
         )
-        var added = false
-        records.update { list ->
-            if (list.none { it.id == record.id }) added = true
-            (listOf(record) + list).distinctBy { it.id }.take(MAX_HISTORY)
-        }
+        val added = storage.insertIfAbsent(record, maxRows = MAX_HISTORY)
         if (added) {
-            _unreadCount.update { it + 1 }
             postNotification(context, record)
         }
         return true
     }
 
     override fun onResetState() {
-        records.value = emptyList()
-        _unreadCount.value = 0
+        clearHistory()
+    }
+
+    fun clearHistory() {
+        AppRuntime.appScope.launch {
+            storage.clearAll()
+        }
     }
 
     fun markAllRead() {
-        _unreadCount.value = 0
+        AppRuntime.appScope.launch {
+            storage.markAllRead()
+        }
     }
 
     @Composable
@@ -195,7 +216,8 @@ class NtfyAlertsPlugin : BackgroundPlugin {
         var selectedTopic by remember { mutableStateOf<String?>(null) }
         var searchExpanded by remember { mutableStateOf(false) }
         var searchQuery by remember { mutableStateOf("") }
-        val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+        val todayTimeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+        val fullTimeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
         LaunchedEffect(items.size) {
             markAllRead()
@@ -258,10 +280,7 @@ class NtfyAlertsPlugin : BackgroundPlugin {
                         Row(
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .clickable {
-                                    records.value = emptyList()
-                                    markAllRead()
-                                }
+                                .clickable { clearHistory() }
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -405,13 +424,25 @@ class NtfyAlertsPlugin : BackgroundPlugin {
                     items(filtered, key = { it.id }) { item ->
                         AlertFeedCard(
                             item = item,
-                            timeText = timeFmt.format(Date(item.receivedAtMs)),
+                            timeText = formatAlertTimestamp(item.receivedAtMs, todayTimeFmt, fullTimeFmt),
                         )
                     }
                 }
             }
         }
     }
+}
+
+private fun formatAlertTimestamp(
+    timestampMs: Long,
+    todayFmt: SimpleDateFormat,
+    fullFmt: SimpleDateFormat,
+): String {
+    val now = Calendar.getInstance()
+    val target = Calendar.getInstance().apply { timeInMillis = timestampMs }
+    val sameDay = now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+        now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+    return if (sameDay) todayFmt.format(Date(timestampMs)) else fullFmt.format(Date(timestampMs))
 }
 
 @Composable
