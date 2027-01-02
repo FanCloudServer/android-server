@@ -83,7 +83,7 @@ jobs:
           # Reserve the next code for a formal tag on this same commit.
           VERSION_CODE=$(( ( $(git show -s --format=%ct HEAD) - 1700000000 ) * 2 ))
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          VERSION_NAME="0.1.0-b${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
+          VERSION_NAME="0.2.0-b${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
 
           if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASSWORD}" ]; then
             KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"

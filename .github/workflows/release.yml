@@ -72,9 +72,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: Android Server ${{ github.ref_name }}
           body: |
-            支持 SyncClipboard 3.3.6 和旧版文本字段，修复上传、拉取与历史记录匹配。
-            长文本按需下载并核对服务器提供的摘要，复制失败时保留原剪贴板。
-            请下载下方正式签名 APK，SHA256SUMS.txt 可用于校验。
+            请下载下方正式签名 APK（支持无损覆盖安装），`SHA256SUMS.txt` 可用于完整性校验。
           generate_release_notes: true
           make_latest: true
           files: android/build/release-out/*
