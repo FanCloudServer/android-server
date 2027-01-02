@@ -120,6 +120,9 @@ class ServerConfigStore(
     private val secretCipher: SecretCipher = AndroidKeystoreSecretCipher(),
 ) {
     private val prefs = context.getSharedPreferences("android_server_cfg", Context.MODE_PRIVATE)
+    private val _credentialDecryptionFailed = MutableStateFlow(false)
+    val credentialDecryptionFailed: StateFlow<Boolean> = _credentialDecryptionFailed.asStateFlow()
+
     private val _config = MutableStateFlow(load())
     val config: StateFlow<ServerConfig> = _config.asStateFlow()
 
@@ -134,6 +137,9 @@ class ServerConfigStore(
         val decNtfyPass = secretCipher.decrypt(prefs.getString("ntfy_pass", "") ?: "")
         val decNtfyToken = secretCipher.decrypt(prefs.getString("ntfy_token", "") ?: "")
         val decScPass = secretCipher.decrypt(prefs.getString("sc_pass", "") ?: "")
+
+        _credentialDecryptionFailed.value =
+            decNtfyPass.decryptionFailed || decNtfyToken.decryptionFailed || decScPass.decryptionFailed
 
         val loaded = ServerConfig(
             ntfyUrl = storedUrl,
@@ -211,6 +217,7 @@ class ServerConfigStore(
             .putBoolean("clip_capture_local", cleaned.captureLocalOnForeground)
             .apply()
         _config.value = cleaned
+        _credentialDecryptionFailed.value = false
 
         return ConfigSaveDiff(
             ntfyAccountChanged = previous.ntfyAccountFingerprint() != cleaned.ntfyAccountFingerprint(),

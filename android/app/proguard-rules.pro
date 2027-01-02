@@ -5,6 +5,7 @@
 
 # Keep Room database & entities
 -keep class com.fancloud.androidserver.plugins.clipboard.data.** { *; }
+-keep class com.fancloud.androidserver.plugins.alerts.data.** { *; }
 
 # Keep Manifest-referenced entry points explicitly
 -keep public class com.fancloud.androidserver.AndroidServerApp

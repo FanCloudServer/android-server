@@ -1,6 +1,7 @@
 package com.fancloud.androidserver
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
@@ -27,6 +28,8 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,12 +52,25 @@ import com.fancloud.androidserver.ui.theme.AppColors
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_OPEN_PLUGIN_ID = "com.fancloud.androidserver.extra.OPEN_PLUGIN_ID"
+
+        fun createOpenPluginIntent(context: android.content.Context, pluginId: String): Intent =
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra(EXTRA_OPEN_PLUGIN_ID, pluginId)
+            }
+    }
+
+    private val pendingPluginId = mutableStateOf<String?>(null)
+
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Permission result handled silently */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeRouteIntent(intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
@@ -83,21 +99,75 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AndroidServerTheme {
-                MainShell(app)
+                MainShell(
+                    app = app,
+                    pendingPluginId = pendingPluginId.value,
+                    onPendingPluginConsumed = { pendingPluginId.value = null },
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeRouteIntent(intent)
+    }
+
+    private fun consumeRouteIntent(intent: Intent?) {
+        val targetPluginId = intent?.getStringExtra(EXTRA_OPEN_PLUGIN_ID)?.takeIf { it.isNotBlank() }
+        if (targetPluginId != null) {
+            pendingPluginId.value = targetPluginId
+            intent.removeExtra(EXTRA_OPEN_PLUGIN_ID)
         }
     }
 }
 
+private val ShellRouteSaver: Saver<ShellRoute, List<String>> = Saver(
+    save = { route ->
+        when (route) {
+            ShellRoute.Hub -> listOf("hub")
+            is ShellRoute.PluginScreen -> listOf("plugin", route.pluginId)
+            is ShellRoute.Settings -> listOf("settings", route.subPage.name)
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            "plugin" -> saved.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { ShellRoute.PluginScreen(it) }
+                ?: ShellRoute.Hub
+            "settings" -> {
+                val sub = saved.getOrNull(1)?.let { name ->
+                    SettingsSubPage.entries.firstOrNull { it.name == name }
+                } ?: SettingsSubPage.Root
+                ShellRoute.Settings(sub)
+            }
+            else -> ShellRoute.Hub
+        }
+    },
+)
+
 @Composable
-private fun MainShell(app: AndroidServerApp) {
+private fun MainShell(
+    app: AndroidServerApp,
+    pendingPluginId: String? = null,
+    onPendingPluginConsumed: () -> Unit = {},
+) {
     val plugins = app.pluginRegistry.plugins
     val alertsPlugin = remember(plugins) {
         plugins.filterIsInstance<NtfyAlertsPlugin>().firstOrNull()
     }
     val unreadAlerts = alertsPlugin?.unreadCount?.collectAsState()?.value ?: 0
 
-    var currentRoute by remember { mutableStateOf<ShellRoute>(ShellRoute.Hub) }
+    var currentRoute by rememberSaveable(stateSaver = ShellRouteSaver) {
+        mutableStateOf<ShellRoute>(ShellRoute.Hub)
+    }
+
+    LaunchedEffect(pendingPluginId) {
+        if (!pendingPluginId.isNullOrBlank()) {
+            currentRoute = ShellRoute.PluginScreen(pendingPluginId)
+            onPendingPluginConsumed()
+        }
+    }
 
     val navigator = remember {
         object : ShellNavigator {

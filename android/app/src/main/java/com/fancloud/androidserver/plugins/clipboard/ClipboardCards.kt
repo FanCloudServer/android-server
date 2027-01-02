@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import android.os.Build
 import android.os.PersistableBundle
 import android.widget.Toast
@@ -441,16 +442,27 @@ internal fun ClipboardHistoryEntityCard(
                             val mediaVisual = remember(rawMediaName, item.type) {
                                 resolveMediaVisualMeta(rawMediaName, item.type)
                             }
-                            var thumbnail by remember(localMediaFile?.absolutePath, isImage) {
-                                mutableStateOf<ImageBitmap?>(null)
-                            }
-                            LaunchedEffect(localMediaFile?.absolutePath, isImage) {
-                                thumbnail = if (isImage && localMediaFile != null) {
-                                    withContext(Dispatchers.IO) {
-                                        decodeSampledImageBitmap(localMediaFile, maxDimPx = 480)
-                                    }
+                            val thumbCacheKey = remember(localMediaFile?.absolutePath, localMediaFile?.lastModified(), isImage) {
+                                if (isImage && localMediaFile != null) {
+                                    "${localMediaFile.absolutePath}:${localMediaFile.lastModified()}"
                                 } else {
                                     null
+                                }
+                            }
+                            var thumbnail by remember(thumbCacheKey) {
+                                mutableStateOf(thumbCacheKey?.let { ClipboardThumbnailCache.get(it) })
+                            }
+                            LaunchedEffect(thumbCacheKey) {
+                                if (thumbCacheKey == null || localMediaFile == null) {
+                                    thumbnail = null
+                                } else if (thumbnail == null) {
+                                    val decoded = withContext(Dispatchers.IO) {
+                                        decodeSampledImageBitmap(localMediaFile, maxDimPx = 480)
+                                    }
+                                    if (decoded != null) {
+                                        ClipboardThumbnailCache.put(thumbCacheKey, decoded)
+                                    }
+                                    thumbnail = decoded
                                 }
                             }
 
@@ -814,6 +826,16 @@ private fun resolveMediaVisualMeta(fileName: String, type: String): MediaVisualM
             containerColor = AppColors.SurfaceLowest,
             extLabel = ext ?: type.uppercase(Locale.US),
         )
+    }
+}
+
+private object ClipboardThumbnailCache {
+    private val cache = LruCache<String, ImageBitmap>(48)
+
+    fun get(key: String): ImageBitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: ImageBitmap) {
+        cache.put(key, bitmap)
     }
 }
 

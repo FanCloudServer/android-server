@@ -11,6 +11,9 @@ on:
       - 'server/**'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   validate-bridges:
     runs-on: ubuntu-latest

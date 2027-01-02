@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.fancloud.androidserver.plugins.alerts.AlertRecord
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,7 +20,13 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 
-@Entity(tableName = "alert_history")
+@Entity(
+    tableName = "alert_history",
+    indices = [
+        Index(value = ["isRead"], name = "index_alert_history_isRead"),
+        Index(value = ["receivedAtMs", "id"], name = "index_alert_history_order"),
+    ],
+)
 data class AlertRecordEntity(
     @PrimaryKey val id: String,
     val topic: String,
@@ -92,13 +101,24 @@ interface AlertHistoryDao {
 
 @Database(
     entities = [AlertRecordEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class AlertsDatabase : RoomDatabase() {
     abstract fun alertHistoryDao(): AlertHistoryDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_alert_history_isRead` ON `alert_history` (`isRead`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_alert_history_order` ON `alert_history` (`receivedAtMs`, `id`)",
+                )
+            }
+        }
+
         @Volatile
         private var instance: AlertsDatabase? = null
 
@@ -109,6 +129,7 @@ abstract class AlertsDatabase : RoomDatabase() {
                     AlertsDatabase::class.java,
                     "alerts_history.db",
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

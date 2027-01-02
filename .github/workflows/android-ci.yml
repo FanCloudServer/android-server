@@ -12,11 +12,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test-and-build:
+  verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: android
@@ -38,6 +40,35 @@ jobs:
 
       - name: Run JVM unit tests and Android Lint
         run: gradle testDebugUnitTest lintDebug --stacktrace
+
+      - name: Build Debug APK for PR verification
+        if: github.event_name == 'pull_request'
+        run: gradle assembleDebug --stacktrace
+
+  publish-latest:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
 
       - name: Prepare signing and version metadata
         id: meta
@@ -110,14 +141,13 @@ jobs:
           retention-days: 14
 
       - name: Clean up fallback debug APK on latest release once signed
-        if: github.event_name != 'pull_request' && steps.meta.outputs.signed == 'true'
+        if: steps.meta.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete-asset latest android-server-latest-debug.apk --yes 2>/dev/null || true
 
       - name: Publish Rolling Latest Release
-        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest

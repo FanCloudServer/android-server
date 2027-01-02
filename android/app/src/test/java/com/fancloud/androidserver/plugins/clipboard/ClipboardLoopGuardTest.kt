@@ -55,4 +55,15 @@ class ClipboardLoopGuardTest {
 
         assertFalse(guard.consumeIfLocalEcho(hash))
     }
+
+    @Test
+    fun nonTextHashIncludesContentHashWhileTextIgnoresIt() {
+        val textWithout = ClipboardLoopGuard.computeHash("Text", "hello", "")
+        val textWith = ClipboardLoopGuard.computeHash("Text", "hello", "", "AB".repeat(32))
+        org.junit.Assert.assertEquals(textWithout, textWith)
+
+        val imgWith = ClipboardLoopGuard.computeHash("Image", "photo.png", "photo.png", "AB".repeat(32))
+        val imgWithout = ClipboardLoopGuard.computeHash("Image", "photo.png", "photo.png")
+        org.junit.Assert.assertNotEquals(imgWith, imgWithout)
+    }
 }

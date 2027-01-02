@@ -68,16 +68,19 @@ docker compose -f docker-compose.yml -f docker-compose.external-net.yml up -d --
 ### 2. 下载并安装 Android 端（GitHub Releases）
 
 1. 打开仓库的 **[Releases](https://github.com/FanCloudServer/android-server/releases)** 页面下载最新 `.apk` 及校验文件 `SHA256SUMS.txt`。
-   - 推送 `main` 分支自动运行单元测试、Lint 并更新滚动 `latest` Release。
+   - PR 触发只读质检（单元测试、Lint、Debug 构建）；推送 `main` 分支通过质检后自动构建并更新滚动 `latest` Release。
    - 推送 `v*` 标签自动触发 `release.yml` 正式发版（强制校验固定密钥 Secrets）。
-2. 打开 App 后默认进入 **「设置」** Tab，填入你的 `ntfy` `https://` 地址、账号密码（或 Token）、告警 Topics 与 `SyncClipboard` 信息，点击 **「保存配置并重连」**。
+2. 打开 App 后进入固定 4-Tab 主界面（**总览 / 剪贴板 / 通知 / 设置**），先在 **「设置」** 中填入你的 `ntfy` `https://` 地址、账号密码（或 Token）、告警 Topics 与 `SyncClipboard` 信息，点击 **「保存」** 自动重连。
 3. 在手机系统设置中为本 App 开启「自启动 + 电池无限制 + 多任务锁定」，并在下拉控制中心添加 **「传剪贴板」** 快捷磁贴。
 
-Android 客户端兼容 SyncClipboard 3.3.6 的 `text`、`dataName`、`transferDataHash` 和旧版 `Clipboard`、`File`，支持**文本、图片与文件**双向收发：上传文本同时填写两套正文字段；图片与文件通过 `PUT /file/{fileName}` + `PUT /SyncClipboard.json` 流式上传（最大 100 MiB），支持应用内选图/选文件、系统分享入口及本机图片剪贴板上传；下载支持从 `file/{dataName}` 与 `/api/history/{profileId}/data` 流式拉取并校验 SHA-256（外链长文本最大 20 MiB，图片/文件最大 100 MiB），图片可直接写入本机剪贴板并预览，图片/文件均支持一键保存到系统相册/下载目录或调用系统分享。
+- **告警通知**：按 ntfy 优先级（高/普通/低）分渠道提醒并自动归组，点击通知直接跳转到「通知」Tab；本地 Room 数据库持久化最近 500 条记录。
+- **剪贴板双向收发**：兼容 SyncClipboard 3.3.6 的 `text`、`dataName`、`transferDataHash` 和旧版 `Clipboard`、`File`，支持**文本、图片与文件**双向收发。上传文本同时填写两套正文字段；图片与文件通过 `PUT /file/{fileName}` + `PUT /SyncClipboard.json` 流式上传（最大 100 MiB，使用 60s 独立长超时客户端），支持应用内选图/选文件、系统分享入口及本机图片剪贴板上传；下载支持从 `file/{dataName}` 与 `/api/history/{profileId}/data` 流式拉取并校验 SHA-256（外链长文本最大 20 MiB，图片/文件最大 100 MiB），图片支持内存 LRU 缩略图预览与写入本机剪贴板，图片/文件均支持一键保存到系统相册/下载目录或调用系统分享。
 
 ---
 
 ## 本地运行测试
+
+> 本仓库未提交 Gradle Wrapper，本地构建 Android 需要安装 **JDK 17** 与 **Gradle 8.10.2**（与 CI 保持一致）。
 
 ```bash
 # 服务端 Bridge 单元测试

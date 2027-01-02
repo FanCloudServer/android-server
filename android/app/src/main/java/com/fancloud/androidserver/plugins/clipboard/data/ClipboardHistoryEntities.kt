@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -29,7 +32,13 @@ enum class ClipboardSyncState {
     }
 }
 
-@Entity(tableName = "clipboard_history")
+@Entity(
+    tableName = "clipboard_history",
+    indices = [
+        Index(value = ["signalHash"], name = "index_clipboard_history_signalHash"),
+        Index(value = ["pinned", "lastAccessedMs", "createdAtMs"], name = "index_clipboard_history_order"),
+    ],
+)
 data class ClipboardHistoryEntity(
     @PrimaryKey val profileId: String,
     val type: String,
@@ -92,19 +101,42 @@ interface ClipboardHistoryDao {
     @Query("DELETE FROM clipboard_history WHERE profileId = :profileId")
     suspend fun deleteById(profileId: String)
 
+    @Query(
+        """
+        DELETE FROM clipboard_history
+        WHERE pinned = 0 AND profileId NOT IN (
+            SELECT profileId FROM clipboard_history
+            ORDER BY pinned DESC, lastAccessedMs DESC, createdAtMs DESC
+            LIMIT :maxRows
+        )
+        """,
+    )
+    suspend fun trimToMax(maxRows: Int = 500)
+
     @Query("DELETE FROM clipboard_history")
     suspend fun clearAll()
 }
 
 @Database(
     entities = [ClipboardHistoryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class ClipboardDatabase : RoomDatabase() {
     abstract fun clipboardHistoryDao(): ClipboardHistoryDao
 
     companion object {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_clipboard_history_signalHash` ON `clipboard_history` (`signalHash`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_clipboard_history_order` ON `clipboard_history` (`pinned`, `lastAccessedMs`, `createdAtMs`)",
+                )
+            }
+        }
+
         @Volatile
         private var instance: ClipboardDatabase? = null
 
@@ -115,6 +147,7 @@ abstract class ClipboardDatabase : RoomDatabase() {
                     ClipboardDatabase::class.java,
                     "clipboard_history.db",
                 )
+                    .addMigrations(MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }
@@ -135,19 +168,43 @@ interface ClipboardHistoryStorage {
 
 class RoomClipboardHistoryStorage(
     private val dao: ClipboardHistoryDao,
+    private val maxStoredRows: Int = 500,
 ) : ClipboardHistoryStorage {
     override fun observeAll(): Flow<List<ClipboardHistoryEntity>> = dao.observeAll()
     override suspend fun getAllSnapshot(): List<ClipboardHistoryEntity> = dao.getAllSnapshot()
     override suspend fun getById(profileId: String): ClipboardHistoryEntity? = dao.getById(profileId)
     override suspend fun getBySignalHash(signalHash: String): ClipboardHistoryEntity? = dao.getBySignalHash(signalHash)
-    override suspend fun upsert(entity: ClipboardHistoryEntity) = dao.upsert(entity)
-    override suspend fun upsertAll(entities: List<ClipboardHistoryEntity>) = dao.upsertAll(entities)
+    override suspend fun upsert(entity: ClipboardHistoryEntity) {
+        dao.upsert(entity)
+        dao.trimToMax(maxStoredRows)
+    }
+
+    override suspend fun upsertAll(entities: List<ClipboardHistoryEntity>) {
+        dao.upsertAll(entities)
+        dao.trimToMax(maxStoredRows)
+    }
+
     override suspend fun deleteById(profileId: String) = dao.deleteById(profileId)
     override suspend fun clearAll() = dao.clearAll()
 }
 
-class InMemoryClipboardHistoryStorage : ClipboardHistoryStorage {
+class InMemoryClipboardHistoryStorage(
+    private val maxStoredRows: Int = 500,
+) : ClipboardHistoryStorage {
     private val map = MutableStateFlow<Map<String, ClipboardHistoryEntity>>(emptyMap())
+
+    private fun trimLocked(entries: Map<String, ClipboardHistoryEntity>): Map<String, ClipboardHistoryEntity> {
+        if (entries.size <= maxStoredRows) return entries
+        val keptIds = entries.values
+            .sortedWith(
+                compareByDescending<ClipboardHistoryEntity> { it.pinned }
+                    .thenByDescending { it.lastAccessedMs }
+                    .thenByDescending { it.createdAtMs },
+            )
+            .take(maxStoredRows)
+            .mapTo(HashSet()) { it.profileId }
+        return entries.filter { (id, entity) -> entity.pinned || id in keptIds }
+    }
 
     override fun observeAll(): Flow<List<ClipboardHistoryEntity>> =
         map.map { current ->
@@ -172,14 +229,14 @@ class InMemoryClipboardHistoryStorage : ClipboardHistoryStorage {
         map.value.values.firstOrNull { it.signalHash == signalHash }
 
     override suspend fun upsert(entity: ClipboardHistoryEntity) {
-        map.update { it + (entity.profileId to entity) }
+        map.update { trimLocked(it + (entity.profileId to entity)) }
     }
 
     override suspend fun upsertAll(entities: List<ClipboardHistoryEntity>) {
         map.update { current ->
             val mutable = current.toMutableMap()
             entities.forEach { mutable[it.profileId] = it }
-            mutable
+            trimLocked(mutable)
         }
     }
 

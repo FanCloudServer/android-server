@@ -315,4 +315,24 @@ class ClipboardHistorySyncTest {
         assertFalse(SyncClipboardClient.isVersionAtLeast3("2.9.1"))
         assertTrue(SyncClipboardClient.isVersionAtLeast3("v3.3.6"))
     }
+
+    @Test
+    fun historyStorageTrimsUnpinnedOldEntriesBeyondCapacityWhileKeepingPinned() = kotlinx.coroutines.test.runTest {
+        val storage = com.fancloud.androidserver.plugins.clipboard.data.InMemoryClipboardHistoryStorage(maxStoredRows = 3)
+        val pinnedOld = ClipboardHistoryMerger.buildLocalTextEntity("pinned", ClipboardSyncState.SYNCED, nowMs = 100L)
+            .copy(pinned = true)
+        storage.upsert(pinnedOld)
+        for (i in 1..4) {
+            storage.upsert(
+                ClipboardHistoryMerger.buildLocalTextEntity("item-$i", ClipboardSyncState.SYNCED, nowMs = i * 1_000L),
+            )
+        }
+
+        val all = storage.getAllSnapshot()
+        assertEquals(3, all.size)
+        assertTrue(all.any { it.fullText == "pinned" })
+        assertTrue(all.any { it.fullText == "item-4" })
+        assertTrue(all.any { it.fullText == "item-3" })
+        assertFalse(all.any { it.fullText == "item-1" })
+    }
 }

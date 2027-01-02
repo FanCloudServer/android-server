@@ -72,6 +72,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
     val context = LocalContext.current
     val navigator = LocalShellNavigator.current
     val saved by app.configStore.config.collectAsState()
+    val credentialDecryptionFailed by app.configStore.credentialDecryptionFailed.collectAsState()
     val status by UnifiedPushService.status.collectAsState()
     var showSecurityDialog by remember { mutableStateOf(false) }
 
@@ -134,6 +135,12 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
+            if (credentialDecryptionFailed) {
+                ValidationErrorsBanner(
+                    errors = listOf("检测到系统密钥库已重置，先前加密保存的密码/Token 无法解密，请重新填写并保存配置。"),
+                )
+            }
+
             // 1. Live Connection Diagnostics Telemetry Card
             LiveDiagnosticsCard(
                 config = saved,
@@ -1441,6 +1448,8 @@ private fun applyConfigSave(
     val saved = app.configStore.current
     if (saved.isNtfyConfigured() && app.pluginRegistry.allSubscribedTopics(saved).isNotEmpty()) {
         UnifiedPushService.start(context, reconnect = true)
+    } else {
+        UnifiedPushService.stop(context)
     }
     Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
 }

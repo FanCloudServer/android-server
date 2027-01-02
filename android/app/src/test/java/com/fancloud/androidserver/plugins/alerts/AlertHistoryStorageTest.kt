@@ -61,4 +61,19 @@ class AlertHistoryStorageTest {
         assertTrue(storage.observeAll().first().isEmpty())
         assertEquals(0, storage.observeUnreadCount().first())
     }
+
+    @Test
+    fun channelSpecMapsPriorityToAppropriateNotificationChannel() {
+        val urgent = NtfyAlertsPlugin.channelSpecForPriority(5)
+        val high = NtfyAlertsPlugin.channelSpecForPriority(4)
+        val normal = NtfyAlertsPlugin.channelSpecForPriority(3)
+        val low = NtfyAlertsPlugin.channelSpecForPriority(2)
+        val min = NtfyAlertsPlugin.channelSpecForPriority(1)
+
+        assertEquals(NtfyAlertsPlugin.ALERT_CHANNEL_HIGH_ID, urgent.channelId)
+        assertEquals(NtfyAlertsPlugin.ALERT_CHANNEL_HIGH_ID, high.channelId)
+        assertEquals(NtfyAlertsPlugin.ALERT_CHANNEL_DEFAULT_ID, normal.channelId)
+        assertEquals(NtfyAlertsPlugin.ALERT_CHANNEL_LOW_ID, low.channelId)
+        assertEquals(NtfyAlertsPlugin.ALERT_CHANNEL_LOW_ID, min.channelId)
+    }
 }

@@ -141,6 +141,7 @@ fun formatSafeClipboardStatusSummary(entry: ClipboardEntry?): String? {
 class ClipboardPlugin(
     internal val configStore: ServerConfigStore,
     private val storage: ClipboardHistoryStorage = InMemoryClipboardHistoryStorage(),
+    private val onClearMediaCache: () -> Unit = {},
 ) : BackgroundPlugin {
 
     companion object {
@@ -196,11 +197,23 @@ class ClipboardPlugin(
 
         val obj = runCatching { JSONObject(message.body) }.getOrNull() ?: return true
         val hash = obj.optString("sha256")
-        if (hash.isNotBlank() && ClipboardLoopGuard.consumeIfLocalEcho(hash)) {
+        val type = SyncClipboardProfile.normalizeProfileType(obj.optString("type", "Text"))
+        val reportedContentHash = obj.optString("content_hash").trim().uppercase(Locale.US)
+        val fileName = obj.optString("file")
+
+        val isLocalEcho = (hash.isNotBlank() && ClipboardLoopGuard.consumeIfLocalEcho(hash)) ||
+            (
+                type != "Text" &&
+                    reportedContentHash.isNotBlank() &&
+                    fileName.isNotBlank() &&
+                    ClipboardLoopGuard.consumeIfLocalEcho(
+                        ClipboardLoopGuard.computeHash(type, fileName, fileName, reportedContentHash),
+                    )
+                )
+        if (isLocalEcho) {
             return true
         }
 
-        val type = SyncClipboardProfile.normalizeProfileType(obj.optString("type", "Text"))
         val mode = obj.optString("mode", "inline")
         val rawText = obj.optString("text")
         val truncated = obj.optBoolean("truncated", mode == "signal")
@@ -220,8 +233,6 @@ class ClipboardPlugin(
         } else {
             0L
         }
-        val reportedContentHash = obj.optString("content_hash").trim().uppercase(Locale.US)
-        val fileName = obj.optString("file")
 
         val entry = ClipboardEntry(
             sha256 = signalHash,
@@ -503,6 +514,7 @@ class ClipboardPlugin(
             },
         )
         AppRuntime.appScope.launch {
+            onClearMediaCache()
             storage.clearAll()
         }
     }
@@ -511,6 +523,7 @@ class ClipboardPlugin(
         _loadedRemotePage.value = 0
         _hasMoreRemote.value = false
         AppRuntime.appScope.launch {
+            onClearMediaCache()
             storage.clearAll()
         }
     }

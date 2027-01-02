@@ -3,6 +3,7 @@ package com.fancloud.androidserver.core.plugin
 import android.content.Context
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.NtfyMessage
+import kotlinx.coroutines.CancellationException
 
 /**
  * Central hub that aggregates all registered [BackgroundPlugin] modules.
@@ -42,6 +43,8 @@ class PluginRegistry(
         for (plugin in plugins) {
             val consumed = try {
                 plugin.onMessage(context, message, config)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 return false
             }

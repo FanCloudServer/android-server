@@ -13,6 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
 data class DecryptedSecret(
     val value: String,
     val needsMigration: Boolean = false,
+    val decryptionFailed: Boolean = false,
 )
 
 interface SecretCipher {
@@ -90,16 +91,18 @@ class AndroidKeystoreSecretCipher(
 
         return try {
             val payload = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
-            if (payload.size <= IV_LEN_BYTES) return DecryptedSecret("")
+            if (payload.size <= IV_LEN_BYTES) {
+                return DecryptedSecret(value = "", needsMigration = false, decryptionFailed = true)
+            }
             val iv = payload.copyOfRange(0, IV_LEN_BYTES)
             val cipherBytes = payload.copyOfRange(IV_LEN_BYTES, payload.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             val key = getOrCreateSecretKey(forceRegenerate = false)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LEN_BITS, iv))
             val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-            DecryptedSecret(value = plain, needsMigration = false)
+            DecryptedSecret(value = plain, needsMigration = false, decryptionFailed = false)
         } catch (_: Exception) {
-            DecryptedSecret(value = "", needsMigration = false)
+            DecryptedSecret(value = "", needsMigration = false, decryptionFailed = true)
         }
     }
 }

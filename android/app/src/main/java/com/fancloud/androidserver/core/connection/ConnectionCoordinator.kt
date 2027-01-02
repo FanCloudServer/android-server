@@ -1,5 +1,6 @@
 package com.fancloud.androidserver.core.connection
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -37,7 +38,7 @@ interface PushWebSocketCallbacks {
     fun onOpen()
     fun onMessage(text: String)
     fun onClosed(code: Int, reason: String)
-    fun onFailure(errorMessage: String)
+    fun onFailure(errorMessage: String, httpCode: Int? = null)
 }
 
 fun interface PushWebSocketFactory {
@@ -120,7 +121,13 @@ class ConnectionCoordinator(
             val saved = if (alert) checkpointStore.load(key) else null
             if (saved != null && message.id in saved.recentIds) continue
 
-            val ok = runCatching { messageHandler(message) }.getOrDefault(false)
+            val ok = try {
+                messageHandler(message)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                false
+            }
             if (alert) {
                 // Do not move past a failed alert until the next replay. Later successful
                 // deliveries still enter the deduplication set.
@@ -341,8 +348,14 @@ class ConnectionCoordinator(
                 handleDisconnectAsync(gen, "已关闭 ($code)")
             }
 
-            override fun onFailure(errorMessage: String) {
-                handleDisconnectAsync(gen, "连接中断: $errorMessage")
+            override fun onFailure(errorMessage: String, httpCode: Int?) {
+                val isAuthError = httpCode == 401 || httpCode == 403
+                val detail = if (isAuthError) {
+                    "鉴权失败 (HTTP $httpCode)，请检查 ntfy 账号/Token"
+                } else {
+                    "连接中断: $errorMessage"
+                }
+                handleDisconnectAsync(gen, detail, useMaxBackoff = isAuthError)
             }
         }
 
@@ -350,7 +363,11 @@ class ConnectionCoordinator(
         activeSocket = createdSocket
     }
 
-    private fun handleDisconnectAsync(gen: Long, reason: String) {
+    private fun handleDisconnectAsync(
+        gen: Long,
+        reason: String,
+        useMaxBackoff: Boolean = false,
+    ) {
         scope.launch {
             stateMutex.withLock {
                 if (gen != activeGeneration) return@withLock
@@ -365,8 +382,8 @@ class ConnectionCoordinator(
                     return@withLock
                 }
 
-                val delayMs = backoffMs
-                backoffMs = (backoffMs * 2).coerceAtMost(maxBackoffMs)
+                val delayMs = if (useMaxBackoff) maxBackoffMs else backoffMs
+                backoffMs = if (useMaxBackoff) maxBackoffMs else (backoffMs * 2).coerceAtMost(maxBackoffMs)
                 updateStatusLocked(connected = false, detail = "$reason，${delayMs / 1000L}s 后重连")
 
                 retryJob?.cancel()

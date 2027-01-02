@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import unittest
@@ -234,7 +235,7 @@ class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["content_hash"], image_hash.upper())
         self.assertEqual(
             payload["sha256"],
-            bridge.compute_clip_hash("Image", "shot_2027.png", "shot_2027.png"),
+            bridge.compute_clip_hash("Image", "shot_2027.png", "shot_2027.png", image_hash),
         )
 
     async def test_v3_file_and_group_snapshots_omit_plaintext_and_preserve_metadata(self):
@@ -287,7 +288,12 @@ class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret_doc.pdf", group_raw)
         self.assertEqual(
             group_payload["sha256"],
-            bridge.compute_clip_hash("Group", "secret_doc.pdf\nphoto.png", "Group_20270101.zip"),
+            bridge.compute_clip_hash(
+                "Group",
+                "secret_doc.pdf\nphoto.png",
+                "Group_20270101.zip",
+                "34" * 32,
+            ),
         )
 
     async def test_v3_external_long_text_is_never_inlined_and_empty_text_does_not_fallback(self):
@@ -401,6 +407,113 @@ class TestSyncClipboardBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed["sha256"], sig_hash)
         self.assertEqual(parsed["content_hash"], "EF" * 32)
         self.assertTrue(len(parsed["file"]) < len(long_name))
+
+    def test_non_text_signal_hash_matches_android_loop_guard(self):
+        # Text ignores content_hash; non-Text appends uppercase content_hash
+        text_without = bridge.compute_clip_hash("Text", "hello", "")
+        text_with = bridge.compute_clip_hash("Text", "hello", "", "ab" * 32)
+        self.assertEqual(text_without, text_with)
+
+        img_hash = bridge.compute_clip_hash("Image", "photo.png", "photo.png", "ab" * 32)
+        img_hash_upper = bridge.compute_clip_hash("Image", "photo.png", "photo.png", "AB" * 32)
+        img_hash_legacy = bridge.compute_clip_hash("Image", "photo.png", "photo.png")
+        self.assertEqual(img_hash, img_hash_upper)
+        self.assertNotEqual(img_hash, img_hash_legacy)
+
+        snap = bridge.parse_profile_snapshot(
+            {
+                "type": 2,
+                "text": "photo.png",
+                "dataName": "photo.png",
+                "hasData": True,
+                "hash": "ab" * 32,
+                "size": 1234,
+            }
+        )
+        self.assertEqual(snap.signal_hash, img_hash_upper)
+
+    async def test_handshake_timeout_raises_clear_error(self):
+        class HangingWs(FakeWebSocket):
+            async def recv(self) -> str:
+                await asyncio.sleep(5.0)
+                return "{}\x1e"
+
+        cfg = self.make_config(handshake_timeout_sec=0.05)
+        b = bridge.SyncClipboardBridge(cfg)
+        ws = HangingWs("")
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            await b.process_ws_session(ws, AsyncMock(), is_reconnect=False)
+
+    async def test_non_retryable_401_fails_immediately_without_retries(self):
+        cfg = self.make_config(forward_retries=3)
+        b = bridge.SyncClipboardBridge(cfg)
+        client = AsyncMock()
+        client.get.return_value = FakeResponse(
+            200, {"Type": "Text", "Clipboard": "secret", "File": ""}
+        )
+        client.post.return_value = FakeResponse(401)
+
+        with self.assertRaises(FakeHttpError):
+            await b.fetch_and_forward(client)
+        self.assertEqual(client.post.await_count, 1)
+
+    def test_retry_after_header_and_retryable_status_classification(self):
+        self.assertTrue(bridge.is_retryable_status(408))
+        self.assertTrue(bridge.is_retryable_status(429))
+        self.assertTrue(bridge.is_retryable_status(503))
+        self.assertFalse(bridge.is_retryable_status(401))
+        self.assertFalse(bridge.is_retryable_status(403))
+        self.assertFalse(bridge.is_retryable_status(400))
+
+        self.assertEqual(bridge.parse_retry_after_seconds({"Retry-After": "3"}), 3.0)
+        self.assertEqual(bridge.parse_retry_after_seconds({"retry-after": "120"}, max_delay=30.0), 30.0)
+        self.assertIsNone(bridge.parse_retry_after_seconds({"Retry-After": "invalid"}))
+        self.assertIsNone(bridge.parse_retry_after_seconds(None))
+
+    async def test_background_forwarder_does_not_block_signalr_ping(self):
+        cfg = self.make_config(sync_on_connect=False)
+        b = bridge.SyncClipboardBridge(cfg)
+
+        forward_started = asyncio.Event()
+        release_forward = asyncio.Event()
+        ping_replied = asyncio.Event()
+
+        class SlowHttpClient:
+            async def get(self, *args, **kwargs):
+                forward_started.set()
+                await release_forward.wait()
+                return FakeResponse(200, {"Type": "Text", "Clipboard": "slow", "File": ""})
+
+            async def post(self, *args, **kwargs):
+                return FakeResponse(200)
+
+        class InteractiveWs:
+            def __init__(self):
+                self.sent: list[str] = []
+
+            async def send(self, data: str):
+                self.sent.append(data)
+                if '"type": 6' in data or '"type":6' in data:
+                    ping_replied.set()
+
+            async def recv(self) -> str:
+                return "{}\x1e"
+
+            def __aiter__(self):
+                async def gen():
+                    yield '{"type":1,"target":"RemoteProfileChanged"}\x1e'
+                    await forward_started.wait()
+                    yield '{"type":6}\x1e'
+                    await asyncio.wait_for(ping_replied.wait(), timeout=1.0)
+                    release_forward.set()
+                    yield '{"type":7}\x1e'
+
+                return gen()
+
+        ws = InteractiveWs()
+        await b.process_ws_session(ws, SlowHttpClient(), is_reconnect=False)
+        self.assertTrue(ping_replied.is_set())
+        self.assertIsNotNone(b.last_pushed_hash)
 
 
 if __name__ == "__main__":

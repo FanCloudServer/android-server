@@ -18,4 +18,12 @@ object AppRuntime {
             .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
+
+    /** Derived OkHttpClient with relaxed I/O timeouts for up to 100 MiB media / long-text transfers. */
+    val mediaHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 }

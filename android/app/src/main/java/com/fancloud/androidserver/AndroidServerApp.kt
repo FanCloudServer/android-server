@@ -8,6 +8,7 @@ import com.fancloud.androidserver.core.plugin.PluginRegistry
 import com.fancloud.androidserver.plugins.alerts.NtfyAlertsPlugin
 import com.fancloud.androidserver.plugins.alerts.data.AlertsDatabase
 import com.fancloud.androidserver.plugins.alerts.data.RoomAlertHistoryStorage
+import com.fancloud.androidserver.plugins.clipboard.ClipboardMediaStore
 import com.fancloud.androidserver.plugins.clipboard.ClipboardPlugin
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardDatabase
 import com.fancloud.androidserver.plugins.clipboard.data.RoomClipboardHistoryStorage
@@ -35,6 +36,7 @@ class AndroidServerApp : Application() {
         clipboardPlugin = ClipboardPlugin(
             configStore = configStore,
             storage = RoomClipboardHistoryStorage(clipboardDb.clipboardHistoryDao()),
+            onClearMediaCache = { ClipboardMediaStore.clearCache(this) },
         )
 
         val alertsDb = AlertsDatabase.getInstance(this)

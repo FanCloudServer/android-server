@@ -14,8 +14,6 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -63,6 +61,12 @@ class UnifiedPushService : Service() {
             context.startForegroundService(intent)
         }
 
+        fun stop(context: Context) {
+            runCatching {
+                context.stopService(Intent(context, UnifiedPushService::class.java))
+            }
+        }
+
         fun refreshNotification(context: Context) {
             val intent = Intent(context, UnifiedPushService::class.java).apply {
                 action = ACTION_REFRESH_NOTIF
@@ -74,10 +78,13 @@ class UnifiedPushService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var coordinator: ConnectionCoordinator
     private lateinit var powerManager: PowerManager
-    private lateinit var wakeLock: PowerManager.WakeLock
+    private lateinit var lifecycleWakeLock: PowerManager.WakeLock
+    private lateinit var messageWakeLock: PowerManager.WakeLock
     private lateinit var alarmManager: AlarmManager
     private lateinit var connectivityManager: ConnectivityManager
 
+    @Volatile
+    private var currentDefaultNetworkHandle: Long? = null
     @Volatile
     private var lastLinkSignature: String? = null
     @Volatile
@@ -85,15 +92,22 @@ class UnifiedPushService : Service() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            currentDefaultNetworkHandle = network.networkHandle
             coordinator.onNetworkAvailable(network.networkHandle)
         }
 
         override fun onLost(network: Network) {
+            if (currentDefaultNetworkHandle == network.networkHandle) {
+                currentDefaultNetworkHandle = null
+                lastLinkSignature = null
+            }
             coordinator.onNetworkLost(network.networkHandle)
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            val sig = "${linkProperties.interfaceName}|${linkProperties.dnsServers.joinToString(",")}"
+            val activeHandle = currentDefaultNetworkHandle
+            if (activeHandle != null && activeHandle != network.networkHandle) return
+            val sig = "${network.networkHandle}|${linkProperties.interfaceName}|${linkProperties.dnsServers.joinToString(",")}"
             val prev = lastLinkSignature
             lastLinkSignature = sig
             if (prev != null && prev != sig) {
@@ -132,8 +146,11 @@ class UnifiedPushService : Service() {
 
         powerManager = getSystemService(PowerManager::class.java)
         alarmManager = getSystemService(AlarmManager::class.java)
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::MsgLock").apply {
+        lifecycleWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::LifecycleLock").apply {
             setReferenceCounted(false)
+        }
+        messageWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidServer::MsgLock").apply {
+            setReferenceCounted(true)
         }
 
         val app = application as AndroidServerApp
@@ -158,11 +175,11 @@ class UnifiedPushService : Service() {
                 }
             },
             messageHandler = { parsed ->
-                acquireShortWakeLock(4_000L)
+                acquireMessageWakeLock(4_000L)
                 try {
                     app.pluginRegistry.dispatch(applicationContext, parsed, app.configStore.current)
                 } finally {
-                    if (wakeLock.isHeld) wakeLock.release()
+                    releaseMessageWakeLock()
                 }
             },
             onStatusUpdated = { next ->
@@ -173,10 +190,7 @@ class UnifiedPushService : Service() {
         )
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        connectivityManager.registerNetworkCallback(req, networkCallback)
+        connectivityManager.registerDefaultNetworkCallback(networkCallback)
 
         val wakeFilter = IntentFilter().apply {
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
@@ -187,7 +201,17 @@ class UnifiedPushService : Service() {
     }
 
     private fun acquireShortWakeLock(timeoutMs: Long) {
-        runCatching { wakeLock.acquire(timeoutMs) }
+        runCatching { lifecycleWakeLock.acquire(timeoutMs) }
+    }
+
+    private fun acquireMessageWakeLock(timeoutMs: Long) {
+        runCatching { messageWakeLock.acquire(timeoutMs) }
+    }
+
+    private fun releaseMessageWakeLock() {
+        runCatching {
+            if (messageWakeLock.isHeld) messageWakeLock.release()
+        }
     }
 
     private fun watchdogPendingIntent(): PendingIntent {
@@ -255,7 +279,7 @@ class UnifiedPushService : Service() {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     acquireShortWakeLock(5_000L)
-                    callbacks.onFailure(t.message ?: "unknown")
+                    callbacks.onFailure(t.message ?: "unknown", response?.code)
                 }
             })
 
@@ -358,8 +382,10 @@ class UnifiedPushService : Service() {
         cancelWatchdog()
         runCatching { unregisterReceiver(systemWakeReceiver) }
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
-        if (wakeLock.isHeld) runCatching { wakeLock.release() }
+        if (lifecycleWakeLock.isHeld) runCatching { lifecycleWakeLock.release() }
+        if (messageWakeLock.isHeld) runCatching { messageWakeLock.release() }
         coordinator.shutdown()
+        _status.value = ConnectionStatus(connected = false, detail = "已停止")
         serviceScope.cancel()
         super.onDestroy()
     }

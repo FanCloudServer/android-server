@@ -161,7 +161,7 @@ object SyncClipboardClient {
                 .put(file.asRequestBody(mediaType))
                 .build()
 
-            AppRuntime.httpClient.newCall(putFileReq).execute().use { resp ->
+            AppRuntime.mediaHttpClient.newCall(putFileReq).execute().use { resp ->
                 if (!resp.isSuccessful) error("文件上传失败: HTTP ${resp.code}")
             }
 
@@ -282,7 +282,7 @@ object SyncClipboardClient {
         parent.mkdirs()
         val tmpFile = File(parent, ".tmp-${System.nanoTime()}-${destFile.name}")
         try {
-            return AppRuntime.httpClient.newCall(request).execute().use { resp ->
+            return AppRuntime.mediaHttpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) error("媒体下载失败: HTTP ${resp.code}")
                 val headerHash = resp.header(HEADER_TRANSFER_DATA_HASH)?.trim()?.takeIf { it.isNotEmpty() }
                 val declaredTransferHash = headerHash ?: expectedTransferHash?.trim()?.takeIf { it.isNotEmpty() }
@@ -416,7 +416,7 @@ object SyncClipboardClient {
                     .addPathSegment(name)
                     .build()
                 val fileRequest = req.newBuilder().url(fileUrl).build()
-                AppRuntime.httpClient.newCall(fileRequest).execute().use { file ->
+                AppRuntime.mediaHttpClient.newCall(fileRequest).execute().use { file ->
                     if (!file.isSuccessful) error("长文本下载失败: HTTP ${file.code}")
                     val source = file.body?.source() ?: error("长文本响应为空")
                     require(!source.request(MAX_TRANSFER_BYTES + 1)) { "长文本超过 20 MiB" }
@@ -569,7 +569,7 @@ object SyncClipboardClient {
             .get()
             .build()
 
-        AppRuntime.httpClient.newCall(req).execute().use { resp ->
+        AppRuntime.mediaHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("历史内容下载失败: HTTP ${resp.code}")
             val headerHash = resp.header(HEADER_TRANSFER_DATA_HASH)?.trim()?.takeIf { it.isNotEmpty() }
             val source = resp.body?.source() ?: error("历史数据响应为空")

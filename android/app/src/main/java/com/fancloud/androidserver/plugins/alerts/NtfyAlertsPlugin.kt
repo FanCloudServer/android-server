@@ -3,6 +3,7 @@ package com.fancloud.androidserver.plugins.alerts
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -40,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.fancloud.androidserver.AndroidServerApp
+import com.fancloud.androidserver.MainActivity
 import com.fancloud.androidserver.R
 import com.fancloud.androidserver.core.config.ServerConfig
 import com.fancloud.androidserver.core.connection.NtfyMessage
@@ -79,13 +81,44 @@ data class AlertRecord(
     val tags: List<String> = emptyList(),
 )
 
+data class AlertNotificationChannelSpec(
+    val channelId: String,
+    val channelName: String,
+    val importance: Int,
+    val compatPriority: Int,
+)
+
 class NtfyAlertsPlugin(
     private val storage: AlertHistoryStorage = InMemoryAlertHistoryStorage(),
 ) : BackgroundPlugin {
     companion object {
-        private const val ALERT_CHANNEL_ID = "ch_ntfy_alerts_high"
+        const val ALERT_CHANNEL_HIGH_ID = "ch_ntfy_alerts_high"
+        const val ALERT_CHANNEL_DEFAULT_ID = "ch_ntfy_alerts_default"
+        const val ALERT_CHANNEL_LOW_ID = "ch_ntfy_alerts_low"
+        const val ALERT_NOTIFICATION_GROUP = "com.fancloud.androidserver.ALERTS_GROUP"
         private const val MAX_HISTORY = 500
         private const val ACCENT_COLOR_PRIMARY = 0xFF2563EB.toInt()
+
+        fun channelSpecForPriority(priority: Int): AlertNotificationChannelSpec = when {
+            priority >= 4 -> AlertNotificationChannelSpec(
+                channelId = ALERT_CHANNEL_HIGH_ID,
+                channelName = "ntfy 高优告警",
+                importance = NotificationManager.IMPORTANCE_HIGH,
+                compatPriority = NotificationCompat.PRIORITY_HIGH,
+            )
+            priority <= 2 -> AlertNotificationChannelSpec(
+                channelId = ALERT_CHANNEL_LOW_ID,
+                channelName = "ntfy 低优通知",
+                importance = NotificationManager.IMPORTANCE_LOW,
+                compatPriority = NotificationCompat.PRIORITY_LOW,
+            )
+            else -> AlertNotificationChannelSpec(
+                channelId = ALERT_CHANNEL_DEFAULT_ID,
+                channelName = "ntfy 普通通知",
+                importance = NotificationManager.IMPORTANCE_DEFAULT,
+                compatPriority = NotificationCompat.PRIORITY_DEFAULT,
+            )
+        }
     }
 
     override val id = "alerts"
@@ -187,21 +220,33 @@ class NtfyAlertsPlugin(
         }
 
         val nm = context.getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
+        val spec = channelSpecForPriority(record.priority)
+        if (nm.getNotificationChannel(spec.channelId) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(
-                    ALERT_CHANNEL_ID,
-                    "ntfy 告警推送",
-                    NotificationManager.IMPORTANCE_HIGH,
+                    spec.channelId,
+                    spec.channelName,
+                    spec.importance,
                 ),
             )
         }
 
-        val notif = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+        val openAlertsIntent = MainActivity.createOpenPluginIntent(context, id)
+        val openAlertsPi = PendingIntent.getActivity(
+            context,
+            record.id.hashCode(),
+            openAlertsIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(context, spec.channelId)
             .setSmallIcon(R.drawable.ic_stat_alert)
             .setColor(ACCENT_COLOR_PRIMARY)
             .setContentTitle("[${record.topic}] ${record.title}")
             .setContentText(record.body)
+            .setContentIntent(openAlertsPi)
+            .setGroup(ALERT_NOTIFICATION_GROUP)
+            .setPriority(spec.compatPriority)
             .setWhen(record.receivedAtMs)
             .setShowWhen(true)
             .setOnlyAlertOnce(true)
@@ -232,8 +277,10 @@ class NtfyAlertsPlugin(
         val todayTimeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
         val fullTimeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
-        LaunchedEffect(items.size) {
-            markAllRead()
+        LaunchedEffect(unread, items.firstOrNull()?.id) {
+            if (unread > 0) {
+                markAllRead()
+            }
         }
 
         val allTopics = remember(savedConfig.alertTopicsCsv, items) {

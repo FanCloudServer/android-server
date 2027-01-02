@@ -3,6 +3,12 @@ services:
     build: ./bridges/syncclipboard-bridge
     container_name: android-server-clip-bridge
     restart: unless-stopped
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - SC_URL=${SC_URL:-}
       - SC_HTTP_URL=${SC_HTTP_URL:-}

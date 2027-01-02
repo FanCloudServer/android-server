@@ -75,15 +75,34 @@ class ClipboardProxyActivity : Activity() {
                 } == true
 
                 if (uri != null && (hasImageMime || item.text.isNullOrBlank())) {
-                    val staged = ClipboardMediaStore.stageFromUri(
-                        context = this,
-                        uri = uri,
-                        forcedType = if (hasImageMime) "Image" else null,
-                    )
-                    staged.onSuccess { media ->
-                        uploadMediaInBackground(media)
-                    }.onFailure { err ->
-                        Toast.makeText(applicationContext, "读取剪贴板媒体失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                    val forcedType = if (hasImageMime) "Image" else null
+                    val appCtx = applicationContext
+                    AppRuntime.appScope.launch {
+                        val staged = withContext(Dispatchers.IO) {
+                            ClipboardMediaStore.stageFromUri(
+                                context = this@ClipboardProxyActivity,
+                                uri = uri,
+                                forcedType = forcedType,
+                            )
+                        }
+                        withContext(Dispatchers.Main) {
+                            finishSilently()
+                        }
+                        staged.onSuccess { media ->
+                            val res = app.clipboardPlugin.uploadStagedMediaAndRecord(media)
+                            withContext(Dispatchers.Main) {
+                                val msg = if (res.isSuccess) {
+                                    "已同步 ${media.fileName} 到电脑"
+                                } else {
+                                    "同步失败: ${res.exceptionOrNull()?.message}"
+                                }
+                                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }.onFailure { err ->
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(appCtx, "读取剪贴板媒体失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 } else {
                     val clipText = item?.coerceToText(this)?.toString().orEmpty()
@@ -92,8 +111,8 @@ class ClipboardProxyActivity : Activity() {
                     } else {
                         uploadInBackground(clipText)
                     }
+                    finishSilently()
                 }
-                finishSilently()
             }
 
             else -> finishSilently()
@@ -112,24 +131,10 @@ class ClipboardProxyActivity : Activity() {
         }
     }
 
-    private fun uploadMediaInBackground(media: StagedLocalMedia) {
-        val app = application as AndroidServerApp
-        val appCtx = applicationContext
-        AppRuntime.appScope.launch {
-            val res = app.clipboardPlugin.uploadStagedMediaAndRecord(media)
-            withContext(Dispatchers.Main) {
-                val msg = if (res.isSuccess) {
-                    "已同步 ${media.fileName} 到电脑"
-                } else {
-                    "同步失败: ${res.exceptionOrNull()?.message}"
-                }
-                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
     private fun finishSilently() {
-        finish()
+        if (!isFinishing) {
+            finish()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
         } else {

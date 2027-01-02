@@ -320,4 +320,76 @@ class ConnectionCoordinatorTest {
             owner.cancel()
         }
     }
+
+    @Test
+    fun messageHandlerCancellationPropagatesWithoutAdvancingCheckpoint() = runTest {
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val sockets = mutableListOf<FakeWebSocket>()
+        val checkpoints = InMemoryCheckpointStore()
+        var handlerStarted = false
+
+        val coordinator = ConnectionCoordinator(
+            scope = owner,
+            wsFactory = { url, _, _, cb -> FakeWebSocket(url, cb).also { sockets += it } },
+            checkpointStore = checkpoints,
+            planProvider = { samplePlan("scope-cancel") },
+            messageHandler = {
+                handlerStarted = true
+                delay(10_000L)
+                true
+            },
+        )
+
+        try {
+            coordinator.start()
+            runCurrent()
+            val ws = sockets.single()
+            ws.callbacks.onOpen()
+            runCurrent()
+
+            ws.callbacks.onMessage("""{"event":"message","id":"msg-slow","time":1798765800,"topic":"alerts"}""")
+            runCurrent()
+            assertTrue(handlerStarted)
+
+            coordinator.shutdown()
+            advanceUntilIdle()
+            assertNull(checkpoints.load("scope-cancel"))
+        } finally {
+            owner.cancel()
+        }
+    }
+
+    @Test
+    fun authFailure401ShowsExplicitDiagnosticAndUsesMaxBackoff() = runTest {
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val sockets = mutableListOf<FakeWebSocket>()
+        val coordinator = ConnectionCoordinator(
+            scope = owner,
+            wsFactory = { url, _, _, cb -> FakeWebSocket(url, cb).also { sockets += it } },
+            checkpointStore = InMemoryCheckpointStore(),
+            planProvider = { samplePlan("scope-auth") },
+            messageHandler = { true },
+            initialBackoffMs = 2_000L,
+            maxBackoffMs = 60_000L,
+        )
+
+        try {
+            coordinator.start()
+            runCurrent()
+            sockets.single().callbacks.onFailure("Expected HTTP 101", httpCode = 401)
+            runCurrent()
+
+            assertFalse(coordinator.status.value.connected)
+            assertTrue(coordinator.status.value.detail.contains("鉴权失败 (HTTP 401)"))
+            assertTrue(coordinator.status.value.detail.contains("60s 后重连"))
+
+            // Must NOT retry after 2s initial backoff
+            advanceTimeBy(10_000L)
+            runCurrent()
+            assertEquals(1, sockets.size)
+        } finally {
+            coordinator.shutdown()
+            owner.cancel()
+        }
+    }
 }
