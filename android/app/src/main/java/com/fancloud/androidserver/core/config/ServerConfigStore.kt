@@ -20,6 +20,7 @@ data class ServerConfig(
     val alertTopicsCsv: String = "",
     val clipTopic: String = "sys-clip",
     val keepaliveSec: Long = 75L,
+    val watchdogIntervalMin: Int = DEFAULT_WATCHDOG_INTERVAL_MIN,
     val syncClipboardUrl: String = "",
     val syncClipboardUser: String = "",
     val syncClipboardPass: String = "",
@@ -40,6 +41,9 @@ data class ServerConfig(
     fun normalizedSyncClipboardUrl(): String = syncClipboardUrl.trim().trimEnd('/')
 
     fun autoWriteLimitBytes(): Int = autoWriteMaxKb.coerceIn(MIN_AUTO_WRITE_KB, MAX_AUTO_WRITE_KB) * 1024
+
+    fun watchdogIntervalLabel(): String =
+        if (watchdogIntervalMin <= 0) "已关闭" else "${watchdogIntervalMin} 分钟"
 
     /**
      * Automatically converts https:// -> wss:// and http:// -> ws:// so users can
@@ -95,6 +99,14 @@ data class ServerConfig(
         const val DEFAULT_AUTO_WRITE_MAX_KB = 256
         const val MAX_AUTO_WRITE_KB = 512
 
+        const val WATCHDOG_DISABLED = 0
+        const val MIN_WATCHDOG_INTERVAL_MIN = 3
+        const val DEFAULT_WATCHDOG_INTERVAL_MIN = 5
+        const val MAX_WATCHDOG_INTERVAL_MIN = 60
+
+        fun normalizeWatchdogMinutes(minutes: Int): Int =
+            if (minutes <= 0) WATCHDOG_DISABLED else minutes.coerceIn(MIN_WATCHDOG_INTERVAL_MIN, MAX_WATCHDOG_INTERVAL_MIN)
+
         private fun sha256(input: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(input.toByteArray(Charsets.UTF_8))
@@ -131,6 +143,9 @@ class ServerConfigStore(
             alertTopicsCsv = prefs.getString("alert_topics_csv", "") ?: "",
             clipTopic = prefs.getString("clip_topic", "sys-clip") ?: "sys-clip",
             keepaliveSec = prefs.getLong("keepalive_sec", 75L),
+            watchdogIntervalMin = ServerConfig.normalizeWatchdogMinutes(
+                prefs.getInt("watchdog_interval_min", ServerConfig.DEFAULT_WATCHDOG_INTERVAL_MIN),
+            ),
             syncClipboardUrl = prefs.getString("sc_url", "") ?: "",
             syncClipboardUser = prefs.getString("sc_user", "") ?: "",
             syncClipboardPass = decScPass.value,
@@ -168,6 +183,7 @@ class ServerConfigStore(
             alertTopicsCsv = newConfig.parsedAlertTopics().joinToString(","),
             clipTopic = newConfig.clipTopic.trim(),
             keepaliveSec = newConfig.keepaliveSec.coerceIn(30L, 180L),
+            watchdogIntervalMin = ServerConfig.normalizeWatchdogMinutes(newConfig.watchdogIntervalMin),
             syncClipboardUrl = newConfig.syncClipboardUrl.trim().trimEnd('/'),
             syncClipboardUser = newConfig.syncClipboardUser.trim(),
             autoWriteMaxKb = newConfig.autoWriteMaxKb.coerceIn(
@@ -184,6 +200,7 @@ class ServerConfigStore(
             .putString("alert_topics_csv", cleaned.alertTopicsCsv)
             .putString("clip_topic", cleaned.clipTopic)
             .putLong("keepalive_sec", cleaned.keepaliveSec)
+            .putInt("watchdog_interval_min", cleaned.watchdogIntervalMin)
             .putString("sc_url", cleaned.syncClipboardUrl)
             .putString("sc_user", cleaned.syncClipboardUser)
             .putString("sc_pass", secretCipher.encrypt(cleaned.syncClipboardPass))

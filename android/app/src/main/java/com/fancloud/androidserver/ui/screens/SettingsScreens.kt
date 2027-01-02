@@ -157,7 +157,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     SettingsNavigationRow(
                         icon = Icons.Rounded.Link,
                         iconTint = AppColors.Primary,
-                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
+                        iconBg = AppColors.PrimaryTint,
                         title = "ntfy 服务器与鉴权",
                         subtitle = if (saved.isNtfyConfigured()) {
                             "${saved.normalizedNtfyUrl()} · ${saved.ntfyAuthModeLabel()}"
@@ -171,9 +171,9 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     SettingsNavigationRow(
                         icon = Icons.Rounded.MonitorHeart,
                         iconTint = AppColors.Primary,
-                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
-                        title = "心跳间隔与断线重连",
-                        subtitle = "${saved.keepaliveSec}s 心跳 · 2s~60s 指数退避",
+                        iconBg = AppColors.PrimaryTint,
+                        title = "心跳间隔与锁屏保活",
+                        subtitle = "${saved.keepaliveSec}s 心跳 · 看门狗 ${saved.watchdogIntervalLabel()}",
                         monoSubtitle = true,
                         onClick = { navigator.openSettings(SettingsSubPage.KeepalivePolicy) },
                     )
@@ -181,7 +181,7 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     SettingsNavigationRow(
                         icon = Icons.Rounded.PowerSettingsNew,
                         iconTint = AppColors.Primary,
-                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.55f),
+                        iconBg = AppColors.PrimaryTint,
                         title = "开机自动拉起后台连接",
                         subtitle = "系统重启后自动恢复前台单通道",
                         trailing = {
@@ -234,8 +234,8 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     val alertCount = saved.parsedAlertTopics().size
                     SettingsNavigationRow(
                         icon = Icons.Rounded.NotificationsActive,
-                        iconTint = AppColors.InkPrimary,
-                        iconBg = AppColors.SurfaceContainer,
+                        iconTint = AppColors.Primary,
+                        iconBg = AppColors.PrimaryTint,
                         title = "告警通知 (ntfy Alerts)",
                         subtitle = if (alertCount > 0) {
                             "订阅 $alertCount 个 Topics · ${saved.parsedAlertTopics().joinToString(", ")}"
@@ -264,13 +264,13 @@ private fun SettingsRootScreen(app: AndroidServerApp) {
                     SettingsNavigationRow(
                         icon = Icons.Rounded.VerifiedUser,
                         iconTint = AppColors.OnSecondaryContainer,
-                        iconBg = AppColors.SecondaryContainer.copy(alpha = 0.7f),
+                        iconBg = AppColors.SecondaryContainer,
                         title = "凭据加密与隐私防泄漏",
                         subtitle = "Keystore AES-256-GCM · 已禁用系统云备份",
                         trailing = {
                             TagPill(
                                 text = "已保护",
-                                containerColor = AppColors.SecondaryContainer.copy(alpha = 0.75f),
+                                containerColor = AppColors.SecondaryContainer,
                                 contentColor = AppColors.OnSecondaryContainer,
                             )
                         },
@@ -375,7 +375,8 @@ private fun LiveDiagnosticsCard(
                 Spacer(Modifier.width(8.dp))
                 Surface(
                     shape = CircleShape,
-                    color = AppColors.SecondaryContainer.copy(alpha = 0.75f),
+                    color = AppColors.PrimaryTint,
+                    border = BorderStroke(1.dp, AppColors.PrimaryBorder.copy(alpha = 0.7f)),
                     modifier = Modifier
                         .clip(CircleShape)
                         .clickable(onClick = onReconnect),
@@ -388,13 +389,13 @@ private fun LiveDiagnosticsCard(
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = null,
-                            tint = AppColors.OnSecondaryContainer,
+                            tint = AppColors.Primary,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
                             text = "立即重连",
                             style = MaterialTheme.typography.labelMedium,
-                            color = AppColors.OnSecondaryContainer,
+                            color = AppColors.Primary,
                         )
                     }
                 }
@@ -605,11 +606,13 @@ private fun KeepaliveSettingsScreen(app: AndroidServerApp) {
     val saved by app.configStore.config.collectAsState()
 
     var keepaliveText by remember(saved) { mutableStateOf(saved.keepaliveSec.toString()) }
+    var watchdogMin by remember(saved) { mutableStateOf(saved.watchdogIntervalMin) }
     var errors by remember { mutableStateOf<List<String>>(emptyList()) }
     val presets = listOf(45L, 60L, 75L, 90L, 120L)
+    val watchdogPresets = listOf(0, 5, 10, 15, 30)
 
     SettingsSubPageContainer(
-        title = "心跳间隔与断线重连",
+        title = "心跳间隔与锁屏保活",
         subtitle = "平衡移动网络 NAT 保活与待机功耗",
         onBack = navigator::navigateBack,
     ) {
@@ -620,7 +623,7 @@ private fun KeepaliveSettingsScreen(app: AndroidServerApp) {
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("快捷推荐预设", style = MaterialTheme.typography.titleSmall, color = AppColors.InkPrimary)
+                Text("WebSocket 心跳预设", style = MaterialTheme.typography.titleSmall, color = AppColors.InkPrimary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(presets) { sec ->
                         val active = keepaliveText == sec.toString()
@@ -659,14 +662,75 @@ private fun KeepaliveSettingsScreen(app: AndroidServerApp) {
             }
         }
 
-        PrimarySaveButton(label = "保存心跳策略") {
+        HairlineCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("锁屏 / Doze 看门狗", style = MaterialTheme.typography.titleSmall, color = AppColors.InkPrimary)
+                    TagPill(
+                        text = if (watchdogMin <= 0) "已关闭" else "${watchdogMin} 分钟",
+                        containerColor = if (watchdogMin <= 0) AppColors.SurfaceLow else AppColors.PrimaryTint,
+                        contentColor = if (watchdogMin <= 0) AppColors.InkMuted else AppColors.Primary,
+                        mono = true,
+                    )
+                }
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(watchdogPresets) { min ->
+                        val active = watchdogMin == min
+                        val label = when (min) {
+                            0 -> "关闭"
+                            ServerConfig.DEFAULT_WATCHDOG_INTERVAL_MIN -> "${min} 分钟 (推荐)"
+                            else -> "${min} 分钟"
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (active) AppColors.Primary else AppColors.SurfaceLow,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { watchdogMin = min },
+                        ) {
+                            Text(
+                                text = label,
+                                style = AppMonoText.Caption,
+                                color = if (active) Color.White else AppColors.InkPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "手机锁屏进入 Doze 深睡后，通过 AlarmManager 定时唤醒检查长连接是否假死并按需重连。间隔越长越省电；关闭后仅依赖系统心跳与亮屏/解锁恢复。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.InkMuted,
+                )
+            }
+        }
+
+        PrimarySaveButton(label = "保存保活策略") {
             val sec = keepaliveText.toLongOrNull() ?: -1L
             if (sec !in 30L..180L) {
                 errors = listOf("心跳间隔必须在 30 到 180 秒之间")
                 return@PrimarySaveButton
             }
             errors = emptyList()
-            applyConfigSave(context, app, saved.copy(keepaliveSec = sec), toastMessage = "心跳策略已更新为 ${sec}s")
+            val updated = saved.copy(
+                keepaliveSec = sec,
+                watchdogIntervalMin = watchdogMin,
+            )
+            applyConfigSave(
+                context,
+                app,
+                updated,
+                toastMessage = "已更新：${sec}s 心跳 · 看门狗 ${updated.watchdogIntervalLabel()}",
+            )
             navigator.navigateBack()
         }
     }
@@ -816,7 +880,7 @@ private fun ClipboardSettingsScreen(app: AndroidServerApp) {
                 testReport?.let { report ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = AppColors.SecondaryContainer.copy(alpha = 0.5f),
+                        color = AppColors.SecondaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
@@ -1154,12 +1218,12 @@ private fun PluginManagerScreen(app: AndroidServerApp) {
                         TagPill(
                             text = if (plugin.pinnedToBottomBar) "底部固定" else "总览入口",
                             containerColor = if (plugin.pinnedToBottomBar) {
-                                AppColors.SecondaryContainer.copy(alpha = 0.7f)
+                                AppColors.PrimaryTint
                             } else {
                                 AppColors.SurfaceLow
                             },
                             contentColor = if (plugin.pinnedToBottomBar) {
-                                AppColors.OnSecondaryContainer
+                                AppColors.Primary
                             } else {
                                 AppColors.InkMuted
                             },
