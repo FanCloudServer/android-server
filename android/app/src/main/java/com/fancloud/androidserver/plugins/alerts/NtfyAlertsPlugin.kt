@@ -3,9 +3,13 @@ package com.fancloud.androidserver.plugins.alerts
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +59,7 @@ import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
 import com.fancloud.androidserver.ui.navigation.SettingsSubPage
 import com.fancloud.androidserver.ui.theme.AppColors
 import com.fancloud.androidserver.ui.theme.AppMonoText
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,7 +85,7 @@ class NtfyAlertsPlugin(
     companion object {
         private const val ALERT_CHANNEL_ID = "ch_ntfy_alerts_high"
         private const val MAX_HISTORY = 500
-        private const val ACCENT_COLOR_TEAL = 0xFF00685F.toInt()
+        private const val ACCENT_COLOR_PRIMARY = 0xFF2563EB.toInt()
     }
 
     override val id = "alerts"
@@ -89,6 +95,8 @@ class NtfyAlertsPlugin(
     override val description = "基于单一 WebSocket 的 ntfy 实时告警与多 Topic 订阅流"
 
     private val records = MutableStateFlow<List<AlertRecord>>(emptyList())
+    val alertRecords: StateFlow<List<AlertRecord>> = records.asStateFlow()
+
     private val _unreadCount = MutableStateFlow(0)
     val unreadCount: StateFlow<Int> = _unreadCount.asStateFlow()
 
@@ -191,7 +199,7 @@ class NtfyAlertsPlugin(
 
         val notif = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_alert)
-            .setColor(ACCENT_COLOR_TEAL)
+            .setColor(ACCENT_COLOR_PRIMARY)
             .setContentTitle("[${record.topic}] ${record.title}")
             .setContentText(record.body)
             .setWhen(record.receivedAtMs)
@@ -204,19 +212,24 @@ class NtfyAlertsPlugin(
         nm.notify(record.id.hashCode(), notif)
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     override fun Content() {
         val context = LocalContext.current
         val navigator = LocalShellNavigator.current
+        val scope = rememberCoroutineScope()
         val app = context.applicationContext as AndroidServerApp
         val savedConfig by app.configStore.config.collectAsState()
         val connStatus by UnifiedPushService.status.collectAsState()
         val items by records.collectAsState()
+        val unread by unreadCount.collectAsState()
 
         var selectedTopic by remember { mutableStateOf<String?>(null) }
         var searchExpanded by remember { mutableStateOf(false) }
         var searchQuery by remember { mutableStateOf("") }
-        val todayTimeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+        var showClearDialog by remember { mutableStateOf(false) }
+        var isRefreshing by remember { mutableStateOf(false) }
+        val todayTimeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
         val fullTimeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
         LaunchedEffect(items.size) {
@@ -240,10 +253,62 @@ class NtfyAlertsPlugin(
             }
         }
 
+        val groupedSections = remember(filtered) {
+            groupAlertsByDay(filtered)
+        }
+
+        if (showClearDialog) {
+            AlertDialog(
+                onDismissRequest = { showClearDialog = false },
+                containerColor = AppColors.SurfaceLowest,
+                title = {
+                    Text(
+                        text = "清空所有告警记录？",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AppColors.InkPrimary,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "将清空本地保存的 ${items.size} 条告警历史，此操作无法撤销。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AppColors.InkSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showClearDialog = false
+                            clearHistory()
+                            Toast.makeText(context, "已清空本地告警记录", Toast.LENGTH_SHORT).show()
+                        },
+                    ) {
+                        Text(
+                            text = "确认清空",
+                            color = AppColors.Error,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearDialog = false }) {
+                        Text("取消", color = AppColors.InkMuted)
+                    }
+                },
+            )
+        }
+
         Column(modifier = Modifier.fillMaxSize()) {
             AppTopHeader(
                 title = "告警通知",
-                subtitle = "ntfy 实时推送流",
+                subtitle = when {
+                    !savedConfig.isNtfyConfigured() -> "未配置 ntfy 通道"
+                    connStatus.connected -> "WS 实时监听 · ${allTopics.size} 个 Topic"
+                    else -> "通道重连中 · 下拉可手动重连"
+                },
+                containerColor = AppColors.Canvas,
+                showDivider = false,
                 titleBadge = {
                     StatusPill(
                         text = if (connStatus.connected) "WS" else "离线",
@@ -276,160 +341,243 @@ class NtfyAlertsPlugin(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                    if (unread > 0) {
+                        IconButton(
+                            onClick = {
+                                markAllRead()
+                                Toast.makeText(context, "已全部标为已读", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DoneAll,
+                                contentDescription = "全部已读",
+                                tint = AppColors.Primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                     if (items.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { clearHistory() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        IconButton(
+                            onClick = { showClearDialog = true },
+                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteSweep,
-                                contentDescription = null,
+                                contentDescription = "清空记录",
                                 tint = AppColors.InkMuted,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = "清空",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AppColors.InkMuted,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
                 },
             )
 
-            LazyColumn(
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = {
+                    isRefreshing = true
+                    if (!savedConfig.isNtfyConfigured()) {
+                        navigator.openSettings(SettingsSubPage.NtfyChannel)
+                        isRefreshing = false
+                    } else {
+                        UnifiedPushService.start(context, reconnect = true)
+                        Toast.makeText(context, "已触发单通道重连", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            delay(550L)
+                            isRefreshing = false
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (searchExpanded) {
-                    item(key = "search_box") {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("搜索标题、正文、Topic 或标签…") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = AppColors.InkMuted,
-                                )
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = cleanInputColors(),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (searchExpanded) {
+                        item(key = "search_box") {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("搜索标题、正文、Topic 或标签…") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        tint = AppColors.InkMuted,
+                                    )
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = cleanInputColors(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
-                }
 
-                // Horizontal Topic Filter Chips
-                item(key = "topic_chips") {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        item(key = "all") {
-                            TopicFilterChip(
-                                label = "全部",
-                                count = items.size,
-                                selected = selectedTopic == null,
-                                onClick = { selectedTopic = null },
-                            )
-                        }
-                        items(allTopics, key = { it }) { topic ->
-                            val count = items.count { it.topic == topic }
-                            TopicFilterChip(
-                                label = topic,
-                                count = count,
-                                selected = selectedTopic == topic,
-                                onClick = { selectedTopic = if (selectedTopic == topic) null else topic },
-                            )
-                        }
-                        item(key = "manage_topics") {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .drawBehind {
-                                        drawRoundRect(
-                                            color = AppColors.InkMuted.copy(alpha = 0.55f),
-                                            style = Stroke(
-                                                width = 1.dp.toPx(),
-                                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
-                                            ),
-                                            cornerRadius = CornerRadius(size.height / 2f),
-                                        )
-                                    }
-                                    .clickable { navigator.openSettings(SettingsSubPage.AlertsConfig) }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = "+ 管理 Topic",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AppColors.InkMuted,
+                    // Horizontal Topic Filter Chips
+                    item(key = "topic_chips") {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            item(key = "all") {
+                                TopicFilterChip(
+                                    label = "全部",
+                                    count = items.size,
+                                    selected = selectedTopic == null,
+                                    onClick = { selectedTopic = null },
                                 )
+                            }
+                            items(allTopics, key = { it }) { topic ->
+                                val count = items.count { it.topic == topic }
+                                TopicFilterChip(
+                                    label = topic,
+                                    count = count,
+                                    selected = selectedTopic == topic,
+                                    onClick = { selectedTopic = if (selectedTopic == topic) null else topic },
+                                )
+                            }
+                            item(key = "manage_topics") {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .drawBehind {
+                                            drawRoundRect(
+                                                color = AppColors.InkMuted.copy(alpha = 0.55f),
+                                                style = Stroke(
+                                                    width = 1.dp.toPx(),
+                                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+                                                ),
+                                                cornerRadius = CornerRadius(size.height / 2f),
+                                            )
+                                        }
+                                        .clickable { navigator.openSettings(SettingsSubPage.AlertsConfig) }
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = "+ 管理 Topic",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = AppColors.InkMuted,
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                // Section label
-                item(key = "feed_header") {
-                    Text(
-                        text = "最近 · ${filtered.size} 条推送",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AppColors.InkMuted,
-                        modifier = Modifier.padding(horizontal = 2.dp),
-                    )
-                }
-
-                if (filtered.isEmpty()) {
-                    item(key = "empty") {
-                        HairlineCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 24.dp, vertical = 32.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Notifications,
-                                    contentDescription = null,
-                                    tint = AppColors.InkMuted,
-                                    modifier = Modifier.size(32.dp),
-                                )
-                                Text(
-                                    text = if (items.isEmpty()) "暂无收到的告警消息" else "没有匹配的告警记录",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = AppColors.InkPrimary,
-                                )
-                                Text(
-                                    text = if (allTopics.isEmpty()) {
-                                        "尚未订阅任何告警 Topic，点击上方「+ 管理 Topic」添加。"
-                                    } else {
-                                        "正在通过单通道监听 ${allTopics.joinToString(", ")}。"
+                    if (filtered.isEmpty()) {
+                        item(key = "empty") {
+                            HairlineCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 32.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Notifications,
+                                        contentDescription = null,
+                                        tint = AppColors.InkMuted,
+                                        modifier = Modifier.size(32.dp),
+                                    )
+                                    Text(
+                                        text = if (items.isEmpty()) "暂无收到的告警消息" else "没有匹配的告警记录",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = AppColors.InkPrimary,
+                                    )
+                                    Text(
+                                        text = if (allTopics.isEmpty()) {
+                                            "尚未订阅任何告警 Topic，点击上方「+ 管理 Topic」添加。"
+                                        } else {
+                                            "正在通过单通道监听 ${allTopics.joinToString(", ")}。"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AppColors.InkMuted,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        groupedSections.forEach { (sectionLabel, sectionItems) ->
+                            item(key = "section_$sectionLabel") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp, start = 2.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = sectionLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = AppColors.InkSecondary,
+                                    )
+                                    Text(
+                                        text = "${sectionItems.size} 条",
+                                        style = AppMonoText.Caption,
+                                        color = AppColors.InkMuted,
+                                    )
+                                }
+                            }
+                            items(sectionItems, key = { it.id }) { item ->
+                                AlertFeedCard(
+                                    item = item,
+                                    timeText = formatAlertTimestamp(item.receivedAtMs, todayTimeFmt, fullTimeFmt),
+                                    onCopy = {
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        val copyText = buildString {
+                                            append(item.title)
+                                            if (item.body.isNotBlank()) {
+                                                append('\n')
+                                                append(item.body)
+                                            }
+                                        }.trim()
+                                        cm.setPrimaryClip(ClipData.newPlainText("alert", copyText))
+                                        Toast.makeText(context, "已复制告警内容", Toast.LENGTH_SHORT).show()
                                     },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AppColors.InkMuted,
                                 )
                             }
                         }
-                    }
-                } else {
-                    items(filtered, key = { it.id }) { item ->
-                        AlertFeedCard(
-                            item = item,
-                            timeText = formatAlertTimestamp(item.receivedAtMs, todayTimeFmt, fullTimeFmt),
-                        )
                     }
                 }
             }
         }
+    }
+}
+
+private fun groupAlertsByDay(items: List<AlertRecord>): List<Pair<String, List<AlertRecord>>> {
+    if (items.isEmpty()) return emptyList()
+    val now = Calendar.getInstance()
+    val todayYear = now.get(Calendar.YEAR)
+    val todayDay = now.get(Calendar.DAY_OF_YEAR)
+
+    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val yesterdayYear = yesterday.get(Calendar.YEAR)
+    val yesterdayDay = yesterday.get(Calendar.DAY_OF_YEAR)
+
+    val todayList = mutableListOf<AlertRecord>()
+    val yesterdayList = mutableListOf<AlertRecord>()
+    val earlierList = mutableListOf<AlertRecord>()
+
+    items.forEach { rec ->
+        val cal = Calendar.getInstance().apply { timeInMillis = rec.receivedAtMs }
+        val y = cal.get(Calendar.YEAR)
+        val d = cal.get(Calendar.DAY_OF_YEAR)
+        when {
+            y == todayYear && d == todayDay -> todayList += rec
+            y == yesterdayYear && d == yesterdayDay -> yesterdayList += rec
+            else -> earlierList += rec
+        }
+    }
+
+    return buildList {
+        if (todayList.isNotEmpty()) add("今天" to todayList)
+        if (yesterdayList.isNotEmpty()) add("昨天" to yesterdayList)
+        if (earlierList.isNotEmpty()) add("更早" to earlierList)
     }
 }
 
@@ -483,7 +631,9 @@ private fun TopicFilterChip(
 private fun AlertFeedCard(
     item: AlertRecord,
     timeText: String,
+    onCopy: () -> Unit,
 ) {
+    var expanded by remember(item.id) { mutableStateOf(false) }
     val isRecovery = item.tags.any {
         it.contains("check", ignoreCase = true) || it.equals("ok", ignoreCase = true)
     }
@@ -493,10 +643,14 @@ private fun AlertFeedCard(
         item.priority <= 2 -> AppColors.InkMuted
         else -> AppColors.Primary
     }
+    val isLongBody = item.body.length > 96 || item.body.count { it == '\n' } >= 2
 
     HairlineCard(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(),
         cornerRadius = 14.dp,
+        onClick = { if (item.body.isNotBlank()) expanded = !expanded },
     ) {
         Row(
             modifier = Modifier
@@ -506,7 +660,7 @@ private fun AlertFeedCard(
             // Left semantic priority bar
             Box(
                 modifier = Modifier
-                    .width(4.dp)
+                    .width(3.dp)
                     .fillMaxHeight()
                     .background(accentColor),
             )
@@ -525,6 +679,7 @@ private fun AlertFeedCard(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
                         Box(
                             modifier = Modifier
@@ -536,6 +691,8 @@ private fun AlertFeedCard(
                                 text = "[${item.topic}]",
                                 style = AppMonoText.Caption,
                                 color = AppColors.InkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         if (item.priority >= 4) {
@@ -553,11 +710,30 @@ private fun AlertFeedCard(
                         }
                     }
 
-                    Text(
-                        text = timeText,
-                        style = AppMonoText.Caption,
-                        color = AppColors.InkMuted,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = timeText,
+                            style = AppMonoText.Caption,
+                            color = AppColors.InkMuted,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onCopy),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "复制告警内容",
+                                tint = AppColors.InkMuted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
                 }
 
                 Text(
@@ -565,7 +741,7 @@ private fun AlertFeedCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = AppColors.InkPrimary,
-                    maxLines = 2,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
 
@@ -574,7 +750,16 @@ private fun AlertFeedCard(
                         text = item.body,
                         style = MaterialTheme.typography.bodyMedium,
                         color = AppColors.InkSecondary,
+                        maxLines = if (expanded) Int.MAX_VALUE else 3,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (isLongBody) {
+                        Text(
+                            text = if (expanded) "收起" else "展开全文",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AppColors.Primary,
+                        )
+                    }
                 }
 
                 if (item.tags.isNotEmpty()) {
