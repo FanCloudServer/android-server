@@ -1,30 +1,21 @@
 package com.fancloud.androidserver.plugins.clipboard
 
-import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.BitmapFactory
-import android.net.Uri
 import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,59 +23,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.app.NotificationCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
-import com.fancloud.androidserver.core.config.ServerConfig
-import com.fancloud.androidserver.core.config.ServerConfigStore
-import com.fancloud.androidserver.core.connection.NtfyMessage
-import com.fancloud.androidserver.core.connection.UnifiedPushService
-import com.fancloud.androidserver.core.plugin.BackgroundPlugin
-import com.fancloud.androidserver.core.plugin.PluginDashboardState
-import com.fancloud.androidserver.core.plugin.PluginTone
-import com.fancloud.androidserver.core.runtime.AppRuntime
 import com.fancloud.androidserver.plugins.clipboard.data.AlignmentState
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardHistoryEntity
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardHistoryMerger
-import com.fancloud.androidserver.plugins.clipboard.data.ClipboardHistoryStorage
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardSyncState
 import com.fancloud.androidserver.plugins.clipboard.data.ClipboardSyncStatus
-import com.fancloud.androidserver.plugins.clipboard.data.InMemoryClipboardHistoryStorage
 import com.fancloud.androidserver.plugins.clipboard.data.SyncOpPhase
-import com.fancloud.androidserver.ui.components.AppTopHeader
 import com.fancloud.androidserver.ui.components.HairlineCard
 import com.fancloud.androidserver.ui.components.StatusPill
 import com.fancloud.androidserver.ui.components.TagPill
-import com.fancloud.androidserver.ui.components.cleanInputColors
 import com.fancloud.androidserver.ui.components.formatByteSize
-import com.fancloud.androidserver.ui.navigation.LocalShellNavigator
-import com.fancloud.androidserver.ui.navigation.SettingsSubPage
 import com.fancloud.androidserver.ui.theme.AppColors
 import com.fancloud.androidserver.ui.theme.AppMonoText
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 
 @Composable
 internal fun ClipboardSyncStatusCard(
@@ -462,12 +424,11 @@ internal fun ClipboardHistoryEntityCard(
 
                         if (isMedia) {
                             val isImage = item.type.equals("Image", ignoreCase = true)
-                            val thumbnail by produceState<ImageBitmap?>(
-                                initialValue = null,
-                                key1 = localMediaFile?.absolutePath,
-                                key2 = isImage,
-                            ) {
-                                value = if (isImage && localMediaFile != null) {
+                            var thumbnail by remember(localMediaFile?.absolutePath, isImage) {
+                                mutableStateOf<ImageBitmap?>(null)
+                            }
+                            LaunchedEffect(localMediaFile?.absolutePath, isImage) {
+                                thumbnail = if (isImage && localMediaFile != null) {
                                     withContext(Dispatchers.IO) {
                                         decodeSampledImageBitmap(localMediaFile, maxDimPx = 480)
                                     }
@@ -484,9 +445,10 @@ internal fun ClipboardHistoryEntityCard(
                                     .background(AppColors.SurfaceLow)
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                             ) {
-                                if (thumbnail != null) {
+                                val previewBmp = thumbnail
+                                if (previewBmp != null) {
                                     Image(
-                                        bitmap = thumbnail!!,
+                                        bitmap = previewBmp,
                                         contentDescription = displayBody,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
@@ -748,7 +710,6 @@ internal fun Context.copyRemoteText(
     Toast.makeText(this, success, Toast.LENGTH_SHORT).show()
     return true
 }
-
 
 private fun decodeSampledImageBitmap(file: File, maxDimPx: Int): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
