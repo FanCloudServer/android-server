@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -304,15 +305,15 @@ class ConnectionCoordinatorTest {
 
         try {
             coordinator.start()
-            advanceUntilIdle()
+            runCurrent()
             sockets.single().callbacks.onFailure("network dropped in doze")
-            advanceUntilIdle()
+            runCurrent()
             assertFalse(coordinator.status.value.connected)
             assertEquals(1, sockets.size)
 
             // Watchdog fires before the 60s coroutine delay expires -> connects immediately
             coordinator.verifyConnectionLiveness("doze_exit")
-            advanceUntilIdle()
+            runCurrent()
             assertEquals(2, sockets.size)
         } finally {
             coordinator.shutdown()
